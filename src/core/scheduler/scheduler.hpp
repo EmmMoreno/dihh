@@ -16,6 +16,7 @@ uintptr_t GetScriptContext(uintptr_t DataModel);
 uintptr_t GetJobByTypeName(const std::string& TypeName, uintptr_t DataModel = 0);
 
 void RequestExecution(std::string Script);
+void RequestExecutionSync(std::string Script);
 void SetProtoCapabilities(Proto* Proto, uintptr_t* Capabilities);
 void SetThreadCapabilities(lua_State* L, int Level, uintptr_t Capabilities);
 void SetIdentity(lua_State* Thread, int Identity, bool IsInstance);

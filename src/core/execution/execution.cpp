@@ -80,11 +80,15 @@ bool Execution::TryGetCachedBytecode(const std::string& Source, std::string& Out
     return true;
 }
 
-std::string Execution::CompileScript(std::string Source)
+std::string Execution::CompileScript(std::string Source, int optimizationLevel)
 {
-    std::string Cached;
-    if (TryGetCachedBytecode(Source, Cached))
-        return Cached;
+    const bool useBytecodeCache = optimizationLevel == 1;
+    if (useBytecodeCache)
+    {
+        std::string Cached;
+        if (TryGetCachedBytecode(Source, Cached))
+            return Cached;
+    }
 
     auto BytecodeEncoding = BytecodeEncoder();
     static const char* CommonGlobals[] = {"Game",   "Workspace", "game", "plugin", "script",
@@ -92,7 +96,7 @@ std::string Execution::CompileScript(std::string Source)
 
     Luau::CompileOptions Options;
     Options.debugLevel = (Source.size() >= 65536) ? 1 : 2;
-    Options.optimizationLevel = 1;
+    Options.optimizationLevel = optimizationLevel;
     Options.mutableGlobals = CommonGlobals;
     Options.vectorLib = "Vector3";
     Options.vectorCtor = "new";
@@ -100,7 +104,7 @@ std::string Execution::CompileScript(std::string Source)
 
     std::string Bytecode = Luau::compile(Source, Options, {}, &BytecodeEncoding);
 
-    if (!Bytecode.empty() && Bytecode[0] != 0 && Source.size() <= kMaxCachedSourceBytes)
+    if (useBytecodeCache && !Bytecode.empty() && Bytecode[0] != 0 && Source.size() <= kMaxCachedSourceBytes)
     {
         const BytecodeCacheKey key{HashSourceFnv1a(Source), Source.size()};
         std::lock_guard<std::mutex> lock(g_BytecodeCacheMutex);

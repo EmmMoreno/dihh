@@ -142,6 +142,10 @@ void TcpServer()
             continue;
         }
 
+        const DWORD rcvTimeoutMs = 3000;
+        setsockopt(ClientSocket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcvTimeoutMs),
+                   sizeof(rcvTimeoutMs));
+
         char ReceivedToken[kTokenBytes]{};
         if (!ReadExactSocket(ClientSocket, ReceivedToken, sizeof(ReceivedToken)) || !TokenMatches(ReceivedToken))
         {
