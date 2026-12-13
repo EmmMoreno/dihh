@@ -321,6 +321,32 @@ int hasmetatable(lua_State* L)
     return 1;
 }
 
+int isprotected(lua_State* L)
+{
+    luaL_checktype(L, 1, LUA_TTABLE);
+    if (lua_getreadonly(L, 1))
+    {
+        lua_pushboolean(L, true);
+        return 1;
+    }
+    bool prot = false;
+    if (lua_getmetatable(L, 1))
+    {
+        if (lua_getreadonly(L, -1))
+            prot = true;
+        else
+        {
+            lua_pushstring(L, ("__metatable"));
+            lua_rawget(L, -2);
+            prot = !lua_isnil(L, -1);
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+    }
+    lua_pushboolean(L, prot);
+    return 1;
+}
+
 void register_lib(lua_State* L)
 {
     Environment->make_global(L, ("hookmetamethod"), hookmetamethod, Metatable::funcnameinc++);
@@ -338,5 +364,7 @@ void register_lib(lua_State* L)
     Environment->make_global(L, ("getmetafield"), getmetafield, Metatable::funcnameinc++);
     Environment->make_global(L, ("hasmetafield"), hasmetafield, Metatable::funcnameinc++);
     Environment->make_global(L, ("hasmetatable"), hasmetatable, Metatable::funcnameinc++);
+    Environment->make_global(L, ("isprotected"), isprotected, Metatable::funcnameinc++);
+    Environment->make_global(L, ("is_protected"), isprotected, Metatable::funcnameinc++);
 }
 } // namespace Metatable

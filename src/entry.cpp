@@ -1,9 +1,14 @@
+#include "client/env/libs/emu/emu.hpp"
 #include "client/env/libs/raknet/raknet.hpp"
 #include "core/communication/communication.hpp"
+#include "core/emulator/emu_api.hpp"
+#include "core/emulator/emu_bridge.hpp"
 #include "core/diagnostics/crash_handler.hpp"
+#include "core/features/feature_gates.hpp"
 #include "core/diagnostics/log.hpp"
 #include "core/globals.hpp"
 #include "core/module_info.hpp"
+#include "core/roblox/offsets/client.hpp"
 #include "core/scheduler/scheduler.hpp"
 #include "core/updater/updater.hpp"
 #include "handler/tp_handler.hpp"
@@ -19,12 +24,17 @@ bool patch(void* address, const void* bytes, size_t length)
 {
     DWORD old = 0;
 
-    if (!VirtualProtect(address, length, PAGE_WRITECOPY, &old))
+    // PAGE_EXECUTE_WRITECOPY (not plain PAGE_WRITECOPY) so the page stays
+    // executable while patched: another thread can execute this page at
+    // any moment, and a non-exec intermediate state NX-faults it.
+    if (!VirtualProtect(address, length, PAGE_EXECUTE_WRITECOPY, &old))
         return false;
 
     memcpy(address, bytes, length);
 
-    VirtualProtect(address, length, old, &old);
+    DWORD restored = 0;
+    if (!VirtualProtect(address, length, old, &restored))
+        return false;
     FlushInstructionCache(GetCurrentProcess(), address, length);
 
     return true;
@@ -33,8 +43,10 @@ bool patch(void* address, const void* bytes, size_t length)
 void LuauLoadDtc()
 {
     HMODULE rbx = GetModuleHandleA("RobloxPlayerBeta.exe");
+    if (!rbx)
+        return;
     const uint8_t hi[] = {0xeb}; // jmp
-    patch((unsigned char*)rbx + 0x24683b0, hi, sizeof(hi));
+    patch(reinterpret_cast<unsigned char*>(rbx) + ClientOffsets::Security::LuauLoadDtcPatch, hi, sizeof(hi));
 }
 
 void raknetwatcher()
@@ -47,7 +59,8 @@ void raknetwatcher()
             Sleep(250);
         }
 
-        Raknet::InitializeHook(RakNet);
+        if (FeatureGates::RaknetEnabled())
+            Raknet::InitializeHook(RakNet);
 
         while (task_scheduler::GetJobByTypeName("Net Peer Send") != 0)
         {
@@ -59,10 +72,8 @@ void raknetwatcher()
 
 void MainThread(HMODULE hModule)
 {
-#ifdef _DEBUG
     LogFile::Init();
     LOGF("Module", "Execution diagnostics build started; pid=%lu", GetCurrentProcessId());
-#endif
     Updater::StartBackgroundCheck();
     char appdata[MAX_PATH] = {};
     if (GetEnvironmentVariableA(("APPDATA"), appdata, MAX_PATH) && appdata[0] != '\0')
@@ -87,22 +98,28 @@ void MainThread(HMODULE hModule)
     // std::thread(raknetwatcher).detach();
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
+// Called by the emulator (see orion::emu_api::ATTACH_EXPORT) on its loader
+// thread right after LoadLibraryW. Runs before DllMain spawns the module thread,
+// so the table is in place before the first environment build.
+extern "C" __declspec(dllexport) void orion_emu_attach(const orion::emu_api::Api* api)
 {
-    LuauLoadDtc();
-    switch (reason)
+    EmuBridge::Attach(api);
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved)
+{
+    if (ul_reason_for_call == DLL_PROCESS_ATTACH)
     {
-    case DLL_PROCESS_ATTACH:
+        LuauLoadDtc();
+
         DisableThreadLibraryCalls(hModule);
+
         std::thread(MainThread, hModule).detach();
+
 #ifdef _DEBUG
         CrashHandler::Initialize();
 #endif
-        break;
-
-    case DLL_PROCESS_DETACH:
-
-        break;
     }
+
     return TRUE;
 }

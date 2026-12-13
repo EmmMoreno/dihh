@@ -538,6 +538,11 @@ const uintptr_t GetObjectTypeNameString = REBASE(0x24E03E0);
 const uintptr_t GetLine = REBASE(0x2465260);
 } // namespace Luau
 const uintptr_t ConnectionDisconnect = REBASE(0x1F6C6E0);
+
+namespace Security
+{
+inline constexpr uintptr_t LuauLoadDtcPatch = 0x24683b0;
+}
 const uintptr_t OpcodeDecodeTable = REBASE(0x76ACFA0);
 } // namespace ClientOffsets
 

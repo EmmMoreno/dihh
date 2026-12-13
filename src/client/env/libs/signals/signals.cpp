@@ -1747,7 +1747,7 @@ static bool resume_foreign_wait(lua_State* source, lua_State* waiting, int first
     return status == LUA_OK || status == LUA_YIELD;
 }
 
-int firesignal(lua_State* L)
+static int firesignal_impl(lua_State* L, bool respectEnabled)
 {
 
     luaL_checktype(L, 1, LUA_TUSERDATA);
@@ -1770,6 +1770,11 @@ int firesignal(lua_State* L)
     while (lua_next(L, conns_idx))
     {
         auto* con = lua_istable(L, -1) ? get_con_from_table(L, -1) : nullptr;
+        if (respectEnabled && con && con->connection && !con_enabled(con))
+        {
+            lua_pop(L, 1);
+            continue;
+        }
         if (con && con->connection)
         {
             lua_State* waiting = get_wait_thread(con->connection);
@@ -1861,6 +1866,11 @@ int firesignal(lua_State* L)
 
     lua_pop(L, 1);
     return 0;
+}
+
+int firesignal(lua_State* L)
+{
+    return firesignal_impl(L, false);
 }
 
 int getconnection(lua_State* L)
@@ -3103,6 +3113,103 @@ int Defersignal(lua_State* L)
     return 0;
 };
 
+static int conn_bool_field(lua_State* L, const char* key)
+{
+    luaL_checktype(L, 1, LUA_TTABLE);
+    lua_getfield(L, 1, key);
+    const bool v = lua_toboolean(L, -1) != 0;
+    lua_pop(L, 1);
+    lua_pushboolean(L, v);
+    return 1;
+}
+
+static int sig_isluaconnection(lua_State* L)
+{
+    return conn_bool_field(L, ("LuaConnection"));
+}
+
+static int sig_isconnectionenabled(lua_State* L)
+{
+    return conn_bool_field(L, ("Enabled"));
+}
+
+static int sig_setconnectionenabled(lua_State* L)
+{
+    luaL_checktype(L, 1, LUA_TTABLE);
+    luaL_checktype(L, 2, LUA_TBOOLEAN);
+    if (lua_toboolean(L, 2))
+        return conn_enable(L);
+    return conn_disable(L);
+}
+
+static int sig_getconnectionthread(lua_State* L)
+{
+    luaL_checktype(L, 1, LUA_TTABLE);
+    lua_getfield(L, 1, ("Thread"));
+    return 1;
+}
+
+static int sig_getconnectionfunction(lua_State* L)
+{
+    luaL_checktype(L, 1, LUA_TTABLE);
+    // return_raw (arg 2) cannot cross globals here: a function stored in a
+    // foreign (game) state cannot be moved into this state (see
+    // copy_signal_value, which yields nil for functions), so foreign
+    // functions stay hidden exactly as the Function field reports them.
+    lua_getfield(L, 1, ("Function"));
+    return 1;
+}
+
+static int sig_iswaitingconnection(lua_State* L)
+{
+    luaL_checktype(L, 1, LUA_TTABLE);
+    auto* con = get_con_from_table(L, 1);
+    bool waiting = false;
+    if (con && con->connection)
+    {
+        lua_State* wt = get_wait_thread(con->connection);
+        waiting = wt && wt->tt == LUA_TTHREAD && lua_status(wt) == LUA_YIELD;
+    }
+    lua_pushboolean(L, waiting);
+    return 1;
+}
+
+static int sig_isgamescriptconnection(lua_State* L)
+{
+    luaL_checktype(L, 1, LUA_TTABLE);
+    auto* con = get_con_from_table(L, 1);
+    bool game = false;
+    if (con && con->connection)
+    {
+        const auto weak_ref = get_weak_object_ptr(con->connection);
+        lua_State* owner = weak_ref ? get_connection_thread(weak_ref) : nullptr;
+        Closure* fn = weak_ref ? get_connection_function(weak_ref) : nullptr;
+        game = owner && fn && fn->tt == LUA_TFUNCTION && !fn->isC && is_foreign_state(L, owner);
+    }
+    lua_pushboolean(L, game);
+    return 1;
+}
+
+static int sig_cfiresignal(lua_State* L)
+{
+    luaL_checktype(L, 1, LUA_TUSERDATA);
+    if (strcmp(luaL_typename(L, 1), ("RBXScriptSignal")) != 0)
+        luaL_typeerror(L, 1, ("RBXScriptSignal"));
+
+    const uintptr_t probeEvent = *static_cast<uintptr_t*>(lua_touserdata(L, 1));
+    uintptr_t probeOwner = 0;
+    char probeClass[128] = {};
+    const bool whitelisted = probeEvent && IsPointerValid(reinterpret_cast<const void*>(probeEvent)) &&
+                             signal_safe_read(reinterpret_cast<void*>(probeEvent + ClientOffsets::RemoteEvent::OwningInstance),
+                                              &probeOwner, sizeof(probeOwner)) &&
+                             probeOwner && IsPointerValid(reinterpret_cast<const void*>(probeOwner)) &&
+                             read_instance_class_name(probeOwner, probeClass, sizeof(probeClass)) &&
+                             IsReplicableClass(probeClass);
+    if (whitelisted)
+        return replicatesignal(L);
+    return firesignal_impl(L, true);
+}
+
 void register_lib(lua_State* L)
 {
     if (!L)
@@ -3125,6 +3232,22 @@ void register_lib(lua_State* L)
     Environment->make_global(L, ("get_signal_cons"), getconnections, Signals::funcnameinc++);
     Environment->make_global(L, ("getconnection"), getconnection, Signals::funcnameinc++);
     Environment->make_global(L, ("firesignal"), firesignal, Signals::funcnameinc++);
+    Environment->make_global(L, ("cfiresignal"), sig_cfiresignal, Signals::funcnameinc++);
+    Environment->make_global(L, ("c_fire_signal"), sig_cfiresignal, Signals::funcnameinc++);
+    Environment->make_global(L, ("isluaconnection"), sig_isluaconnection, Signals::funcnameinc++);
+    Environment->make_global(L, ("is_lua_connection"), sig_isluaconnection, Signals::funcnameinc++);
+    Environment->make_global(L, ("isconnectionenabled"), sig_isconnectionenabled, Signals::funcnameinc++);
+    Environment->make_global(L, ("is_connection_enabled"), sig_isconnectionenabled, Signals::funcnameinc++);
+    Environment->make_global(L, ("setconnectionenabled"), sig_setconnectionenabled, Signals::funcnameinc++);
+    Environment->make_global(L, ("set_connection_enabled"), sig_setconnectionenabled, Signals::funcnameinc++);
+    Environment->make_global(L, ("getconnectionthread"), sig_getconnectionthread, Signals::funcnameinc++);
+    Environment->make_global(L, ("get_connection_thread"), sig_getconnectionthread, Signals::funcnameinc++);
+    Environment->make_global(L, ("getconnectionfunction"), sig_getconnectionfunction, Signals::funcnameinc++);
+    Environment->make_global(L, ("get_connection_function"), sig_getconnectionfunction, Signals::funcnameinc++);
+    Environment->make_global(L, ("iswaitingconnection"), sig_iswaitingconnection, Signals::funcnameinc++);
+    Environment->make_global(L, ("is_waiting_connection"), sig_iswaitingconnection, Signals::funcnameinc++);
+    Environment->make_global(L, ("isgamescriptconnection"), sig_isgamescriptconnection, Signals::funcnameinc++);
+    Environment->make_global(L, ("is_game_script_connection"), sig_isgamescriptconnection, Signals::funcnameinc++);
     Environment->make_global(L, ("replicatesignal"), replicatesignal, Signals::funcnameinc++);
     Environment->make_global(L, ("setproximitypromptduration"), setproximitypromptduration, Signals::funcnameinc++);
     Environment->make_global(L, ("getproximitypromptduration"), getproximitypromptduration, Signals::funcnameinc++);

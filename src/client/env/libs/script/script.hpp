@@ -58,7 +58,7 @@ int getscripthash(lua_State* L);
 bool IsModuleScriptValue(lua_State* L, int index);
 int getloadedmodules(lua_State* L);
 int getscripts(lua_State* L);
-void PushGCObjects(lua_State* L, bool includeTables);
+void PushGCObjects(lua_State* L, bool includeTables, bool liveFirst = false);
 int getgc(lua_State* L);
 int getrenv(lua_State* L);
 int getcallingscript(lua_State* L);

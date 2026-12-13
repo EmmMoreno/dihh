@@ -14,6 +14,7 @@
 #include "client/env/yielding/yielding.hpp"
 #include "core/diagnostics/log.hpp"
 #include "core/execution/execution.hpp"
+#include "core/features/feature_gates.hpp"
 #include "core/globals.hpp"
 #include "core/roblox/security/xorstr.hpp"
 #include "renderer/ui/ui.hpp"
@@ -912,15 +913,18 @@ static bool ExecuteGameImpl()
     g_StepPhase.store("DrawingImmediate::Render", std::memory_order_release);
     DrawingImmediate::Render(Shared::ExploitThread);
     g_StepPhase.store("Raknet", std::memory_order_release);
-    if (!Raknet::hooked)
+    if (FeatureGates::RaknetEnabled())
     {
-        if (uintptr_t peerJob = task_scheduler::GetJobByTypeName(ClientOffsets::RakNet::JobNameSend, 0))
-            Raknet::InitializeHook(peerJob);
+        if (!Raknet::hooked)
+        {
+            if (uintptr_t peerJob = task_scheduler::GetJobByTypeName(ClientOffsets::RakNet::JobNameSend, 0))
+                Raknet::InitializeHook(peerJob);
+        }
+        if (Raknet::NeedsDiagScan())
+            Raknet::DiagScan(Shared::ExploitThread,
+                             task_scheduler::GetJobByTypeName(ClientOffsets::RakNet::JobNameRecv, 0));
+        Raknet::ProcessCallbacks(Shared::ExploitThread);
     }
-    if (Raknet::NeedsDiagScan())
-        Raknet::DiagScan(Shared::ExploitThread,
-                         task_scheduler::GetJobByTypeName(ClientOffsets::RakNet::JobNameRecv, 0));
-    Raknet::ProcessCallbacks(Shared::ExploitThread);
     g_StepPhase.store("Yielding::RunYield", std::memory_order_release);
     Yielding::RunYield();
     g_StepPhase.store("ExecuteGameImpl_done", std::memory_order_release);
@@ -1064,14 +1068,31 @@ void task_scheduler::RequestExecution(std::string Script)
         return;
 
     // Compile off the game thread so large scripts never stall a render/step frame.
+    const uint64_t gen = Shared::StateGeneration.load(std::memory_order_acquire);
     std::thread(
-        [src = std::move(Script)]() mutable
+        [src = std::move(Script), gen]() mutable
         {
             std::string bytecode = Execution::CompileScript(std::move(src));
             std::lock_guard<std::mutex> lock(Shared::ExecutionRequestsMutex);
+            if (gen != Shared::StateGeneration.load(std::memory_order_acquire))
+                return;
             Shared::CompiledExecutionRequests.push_back(std::move(bytecode));
         })
         .detach();
+}
+
+void task_scheduler::RequestExecutionSync(std::string Script)
+{
+    if (Script.empty())
+        return;
+
+    // Synchronous variant for environment init scripts: enqueue order must
+    // match call order and precede any user payload, otherwise a payload
+    // whose compile finishes first overtakes still-compiling init scripts
+    // and runs against a half-initialized environment.
+    std::string bytecode = Execution::CompileScript(std::move(Script));
+    std::lock_guard<std::mutex> lock(Shared::ExecutionRequestsMutex);
+    Shared::CompiledExecutionRequests.push_back(std::move(bytecode));
 }
 
 uintptr_t task_scheduler::GetJobByTypeName(const std::string& TypeName, uintptr_t DataModel)

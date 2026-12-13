@@ -143,6 +143,10 @@ void push_clone(lua_State* L, Closure* source);
 int HookLuaDispatcher(lua_State* L);
 
 void ensure_debug_info_hook(lua_State* L);
+
+// Inner Lua chunk of a loadstring wrapper closure (upvalue 3), or nullptr
+// when fn is not a loadstring wrapper.
+Closure* loadstring_inner_closure(Closure* fn);
 void ensure_debug_traceback_hook(lua_State* L);
 void ensure_fenv_globals(lua_State* L);
 void EnsureInvokeSecurityHook(lua_State* L);

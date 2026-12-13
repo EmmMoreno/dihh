@@ -48,11 +48,9 @@ constexpr uint64_t make_key(uint64_t seed)
          .decrypt())
 
 #define XORSTR_STATIC(str)                                                                                             \
-    (                                                                                                                  \
-        []() -> const char*                                                                                            \
-        {                                                                                                              \
-            static xorstr_detail::encrypted_string<sizeof(str),                                                        \
-                                                   xorstr_detail::make_key(__COUNTER__ + (__LINE__ << 16))>            \
-                enc(str);                                                                                              \
-            return enc.decrypt();                                                                                      \
-        }())
+    ([]() -> const char* {                                                                                             \
+        static xorstr_detail::encrypted_string<sizeof(str), xorstr_detail::make_key(__COUNTER__ + (__LINE__ << 16))>   \
+            enc(str);                                                                                                  \
+        static const char* const cached = enc.decrypt();                                                               \
+        return cached;                                                                                                 \
+    }())

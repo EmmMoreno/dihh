@@ -21,7 +21,7 @@
 #include <string>
 namespace FFlagOffsets
 {
-inline std::string ClientVersion = "version-a6be0dc9d0dd480e";
+inline std::string ClientVersion = "version-70bb79661b974de9";
 
 namespace FFlagList
 {

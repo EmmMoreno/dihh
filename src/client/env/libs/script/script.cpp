@@ -33,8 +33,15 @@
 
 #include <lmem.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <mutex>
+#include <thread>
+#include <cstdlib>
+#include <cstring>
+#include <unordered_set>
+#include <vector>
 
 namespace
 {
@@ -646,9 +653,11 @@ int getloadedmodules(lua_State* L)
                       auto* c = static_cast<GCOContext*>(ctx);
                       auto* cL = c->pLua;
 
-                      if (isdead(cL->global, pGcObj))
-                          return false;
-
+                      // No isdead filter: the raised GCthreshold above freezes
+                      // sweeping during the walk, visitpage already skips freed
+                      // (LUA_TNIL) blocks, and an otherwhite-but-unswept closure
+                      // is still a valid loaded module. Filtering it made the
+                      // result depend on how far marking had progressed.
                       if (pGcObj->gch.tt == LUA_TUSERDATA)
                       {
                           cL->top->value.gc = pGcObj;
@@ -724,7 +733,8 @@ int getloadedmodules(lua_State* L)
                                       lua_pop(cL, 1);
                                   }
 
-                                  if (isModule && (c->includeCore || !ScriptUnderCorePtr(script_addr, c->anchors)))
+                                  if (isModule && IsModuleScriptLoaded(script_addr) &&
+                                      (c->includeCore || !ScriptUnderCorePtr(script_addr, c->anchors)))
                                   {
                                       lua_rawseti(cL, -4, ++c->itemsFound);
                                       lua_pop(cL, 2);
@@ -738,9 +748,62 @@ int getloadedmodules(lua_State* L)
                       return false;
                   });
 
+    // Visit order is newest page first (pages prepend), so the result reads
+    // newest-module first and later loads displace earlier ones at the
+    // front. Reverse to load order: earliest-loaded modules stay at the
+    // front no matter what loads afterwards.
+    for (int lo = 1, hi = gcCtx.itemsFound; lo < hi; ++lo, --hi)
+    {
+        lua_rawgeti(L, -1, lo);
+        lua_rawgeti(L, -2, hi);
+        lua_rawseti(L, -3, lo);
+        lua_rawseti(L, -2, hi);
+    }
+
     L->global->GCthreshold = oldThreshold;
     if (includeCore)
         AppendCoreScripts(L, 1, gcCtx.itemsFound);
+
+    // Re-verify at return time: while a place is still streaming in, an
+    // Instance can be freed and its memory reused between the walk above
+    // and the caller reading the result (the same hazard getscripts guards
+    // against). Drop entries that no longer read back as a loaded
+    // ModuleScript instead of handing the caller a stale userdata.
+    {
+        const int resultIdx = lua_gettop(L);
+        const int count = static_cast<int>(lua_objlen(L, resultIdx));
+        int writeIdx = 0;
+        for (int i = 1; i <= count; ++i)
+        {
+            lua_rawgeti(L, resultIdx, i);
+            bool keep = false;
+            if (lua_isuserdata(L, -1) && lua_objlen(L, -1) >= sizeof(uintptr_t))
+            {
+                const uintptr_t scriptAddr = *reinterpret_cast<uintptr_t*>(lua_touserdata(L, -1));
+                if (scriptAddr && IsModuleScriptLoaded(scriptAddr))
+                {
+                    char classBuf[64];
+                    keep = ReadInstanceClassName(scriptAddr, classBuf, sizeof(classBuf)) &&
+                           strcmp(classBuf, ("ModuleScript")) == 0;
+                }
+            }
+            if (keep)
+            {
+                ++writeIdx;
+                if (writeIdx != i)
+                {
+                    lua_pushvalue(L, -1);
+                    lua_rawseti(L, resultIdx, writeIdx);
+                }
+            }
+            lua_pop(L, 1);
+        }
+        for (int i = count; i > writeIdx; --i)
+        {
+            lua_pushnil(L);
+            lua_rawseti(L, resultIdx, i);
+        }
+    }
     return 1;
 }
 
@@ -856,6 +919,150 @@ __forceinline int getscripts(lua_State* L)
                       return true;
                   });
     L->global->GCthreshold = ullOldThreshold;
+
+    // The GC walk only sees instances that still have a Lua userdata alive. A
+    // script that errors removes its running thread, and once nothing else
+    // holds the wrapper the instance drops out of the walk even though it is
+    // still in the DataModel. Walk the DataModel as well so getscripts() lists
+    // every script the game can see, not just the ones a live thread keeps
+    // rooted. Identity is the instance address, so nothing is returned twice.
+    {
+        std::unordered_set<uintptr_t> seen;
+        seen.reserve(static_cast<size_t>(Context.n) + 64);
+        for (int i = 1; i <= Context.n; ++i)
+        {
+            lua_rawgeti(L, resultIndex, i);
+            if (lua_type(L, -1) == LUA_TUSERDATA && lua_objlen(L, -1) >= sizeof(uintptr_t))
+                seen.insert(*reinterpret_cast<const uintptr_t*>(lua_touserdata(L, -1)));
+            lua_pop(L, 1);
+        }
+
+        const int top = lua_gettop(L);
+        lua_getglobal(L, ("game"));
+        if (lua_type(L, -1) == LUA_TUSERDATA)
+        {
+            lua_getfield(L, -1, ("GetDescendants"));
+            if (lua_isfunction(L, -1))
+            {
+                lua_pushvalue(L, -2);
+                if (lua_pcall(L, 1, 1, 0) == LUA_OK && lua_istable(L, -1))
+                {
+                    const int count = static_cast<int>(lua_objlen(L, -1));
+                    for (int i = 1; i <= count; ++i)
+                    {
+                        lua_rawgeti(L, -1, i);
+                        if (lua_type(L, -1) == LUA_TUSERDATA && lua_objlen(L, -1) >= sizeof(uintptr_t))
+                        {
+                            const uintptr_t addr = *reinterpret_cast<const uintptr_t*>(lua_touserdata(L, -1));
+                            char classBuf[64];
+                            bool include = false;
+                            if (addr && ReadInstanceClassName(addr, classBuf, sizeof(classBuf)))
+                            {
+                                if (!strcmp(classBuf, ("LocalScript")) || !strcmp(classBuf, ("ModuleScript")) ||
+                                    !strcmp(classBuf, ("CoreScript")))
+                                {
+                                    include = true;
+                                }
+                                else if (!strcmp(classBuf, ("Script")))
+                                {
+                                    lua_getfield(L, -1, ("RunContext"));
+                                    if (lua_isuserdata(L, -1) || lua_isstring(L, -1))
+                                    {
+                                        lua_getfield(L, -1, ("Name"));
+                                        const char* runContext = lua_isstring(L, -1) ? lua_tostring(L, -1) : nullptr;
+                                        include = runContext && !strcmp(runContext, ("Client"));
+                                        lua_pop(L, 1);
+                                    }
+                                    lua_pop(L, 1);
+                                }
+                            }
+                            if (include && (Context.includeCore || !ScriptUnderCorePtr(addr, anchors)) &&
+                                seen.insert(addr).second)
+                            {
+                                lua_pushvalue(L, -1);
+                                lua_rawseti(L, resultIndex, ++Context.n);
+                            }
+                        }
+                        lua_pop(L, 1);
+                    }
+                }
+            }
+        }
+        lua_settop(L, top);
+    }
+
+    // Re-verify every entry at return time: an instance collected during
+    // the walks can have its memory reused by an unrelated Instance
+    // subclass, and the stale wrapper would then hand callers a
+    // non-script. Drop entries whose class no longer reads as a script.
+    {
+        const int top = lua_gettop(L);
+        int kept = 0;
+        for (int i = 1; i <= Context.n; ++i)
+        {
+            lua_rawgeti(L, resultIndex, i);
+            bool keep = false;
+            if (lua_type(L, -1) == LUA_TUSERDATA && lua_objlen(L, -1) >= sizeof(uintptr_t))
+            {
+                const uintptr_t addr = *reinterpret_cast<const uintptr_t*>(lua_touserdata(L, -1));
+                char classBuf[64]{};
+                bool haveClass = false;
+                if (addr && ReadInstanceClassName(addr, classBuf, sizeof(classBuf)))
+                {
+                    haveClass = true;
+                }
+                else
+                {
+                    lua_getfield(L, -1, ("ClassName"));
+                    if (lua_isstring(L, -1))
+                    {
+                        const char* cn = lua_tostring(L, -1);
+                        if (cn)
+                        {
+                            strncpy_s(classBuf, cn, sizeof(classBuf) - 1);
+                            haveClass = true;
+                        }
+                    }
+                    lua_pop(L, 1);
+                }
+                if (haveClass)
+                {
+                    if (!strcmp(classBuf, ("LocalScript")) || !strcmp(classBuf, ("ModuleScript")) ||
+                        !strcmp(classBuf, ("CoreScript")))
+                    {
+                        keep = true;
+                    }
+                    else if (!strcmp(classBuf, ("Script")))
+                    {
+                        lua_getfield(L, -1, ("RunContext"));
+                        if (lua_isuserdata(L, -1) || lua_isstring(L, -1))
+                        {
+                            lua_getfield(L, -1, ("Name"));
+                            const char* runContext = lua_isstring(L, -1) ? lua_tostring(L, -1) : nullptr;
+                            keep = runContext && !strcmp(runContext, ("Client"));
+                            lua_pop(L, 1);
+                        }
+                        lua_pop(L, 1);
+                    }
+                }
+            }
+            if (keep)
+            {
+                ++kept;
+                lua_pushvalue(L, -1);
+                lua_rawseti(L, resultIndex, kept);
+            }
+            lua_pop(L, 1);
+        }
+        for (int i = kept + 1; i <= Context.n; ++i)
+        {
+            lua_pushnil(L);
+            lua_rawseti(L, resultIndex, i);
+        }
+        Context.n = kept;
+        lua_settop(L, top);
+    }
+
     if (Context.includeCore)
         AppendCoreScripts(L, resultIndex, Context.n);
     return 1;
@@ -900,10 +1107,449 @@ int PushGCObjectsOfType(lua_State* L, int targetType, int reserveHint)
     return ctx.itemsFound;
 }
 
-void PushGCObjects(lua_State* L, bool includeTables)
+// Snapshot grace for getgc: the result table is weak (kvs), so the next GC
+// atomic nils entries whose objects died, and table.find stops at the first
+// nil. Entries can therefore hole out ahead of live ones in the window
+// between getgc returning and the caller searching the result. Keep the GC
+// threshold raised through the walk and for a short grace after return
+// (150ms, capped at 1s of continuous pause); a watchdog thread restores the
+// saved threshold when the grace expires.
+static std::mutex gcPauseMutex;
+static bool gcPauseActive = false;
+static bool gcPauseSnapshotDone = false;
+static size_t gcPauseSavedThreshold = 0;
+static global_State* gcPauseGlobal = nullptr;
+static std::chrono::steady_clock::time_point gcPauseStart{};
+static std::chrono::steady_clock::time_point gcPauseDeadline{};
+static std::once_flag gcWatchdogOnce;
+static std::atomic<bool> gcWatchdogRunning{false};
+
+static void gcPauseWatchdog()
+{
+    gcWatchdogRunning.store(true);
+    for (;;)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::lock_guard<std::mutex> lock(gcPauseMutex);
+        if (!gcPauseActive || !gcPauseGlobal)
+            continue;
+        const auto now = std::chrono::steady_clock::now();
+        const bool expired = (gcPauseSnapshotDone && now >= gcPauseDeadline) ||
+                             (!gcPauseSnapshotDone && now >= gcPauseStart + std::chrono::milliseconds(2000));
+        if (expired)
+        {
+            if (gcPauseGlobal->GCthreshold == SIZE_MAX)
+                gcPauseGlobal->GCthreshold = gcPauseSavedThreshold;
+            gcPauseActive = false;
+            gcPauseSnapshotDone = false;
+            gcPauseGlobal = nullptr;
+        }
+    }
+}
+
+static void gcPauseBegin(global_State* g)
+{
+    try
+    {
+        std::call_once(gcWatchdogOnce, []() { std::thread(gcPauseWatchdog).detach(); });
+    }
+    catch (...)
+    {
+    }
+    std::lock_guard<std::mutex> lock(gcPauseMutex);
+    if (!gcPauseActive)
+    {
+        gcPauseSavedThreshold = g->GCthreshold;
+        gcPauseStart = std::chrono::steady_clock::now();
+        gcPauseActive = true;
+    }
+    gcPauseGlobal = g;
+    gcPauseSnapshotDone = false;
+    g->GCthreshold = SIZE_MAX;
+}
+
+static void gcPauseExtend()
+{
+    std::lock_guard<std::mutex> lock(gcPauseMutex);
+    if (!gcPauseActive)
+        return;
+    if (!gcWatchdogRunning.load())
+    {
+        if (gcPauseGlobal && gcPauseGlobal->GCthreshold == SIZE_MAX)
+            gcPauseGlobal->GCthreshold = gcPauseSavedThreshold;
+        gcPauseActive = false;
+        gcPauseSnapshotDone = false;
+        gcPauseGlobal = nullptr;
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    auto deadline = now + std::chrono::milliseconds(150);
+    const auto cap = gcPauseStart + std::chrono::milliseconds(1000);
+    if (deadline > cap)
+        deadline = cap;
+    gcPauseDeadline = deadline;
+    gcPauseSnapshotDone = true;
+}
+
+void PushGCObjects(lua_State* L, bool includeTables, bool liveFirst)
 {
     lua_rawcheckstack(L, 4);
     luaC_threadbarrier(L);
+
+    // Live-first insertion for direct getgc calls: compute the reachable set
+    // with a read-only traversal from GC roots (mirroring lgc.cpp marking
+    // edges, weak tables treated as strong). The GC is not advanced, stepped
+    // or swept here. Candidates are collected during the walk and inserted
+    // live-first, then all remaining candidates appended as fallback, so
+    // weak-held objects stay present while strongly reachable entries sit
+    // ahead of any entry the next atomic can nil into a hole.
+    std::unordered_set<GCObject*> liveSet;
+    if (liveFirst)
+    {
+        auto* g = L->global;
+        std::vector<std::pair<uintptr_t, uintptr_t>> rangesLF;
+        const auto collectRangesLF = [&](lua_Page* head)
+        {
+            for (lua_Page* pg = head; pg; pg = pg->listnext)
+            {
+                if (pg->blockSize <= 0)
+                    continue;
+                const int bc = (pg->pageSize - static_cast<int>(offsetof(lua_Page, data))) / pg->blockSize;
+                if (bc <= 0)
+                    continue;
+                char* d = pg->flags == 1 ? pg->dataptr : pg->data;
+                if (!d)
+                    continue;
+                const uintptr_t b = reinterpret_cast<uintptr_t>(d);
+                rangesLF.push_back({b, b + static_cast<uintptr_t>(bc * pg->blockSize)});
+            }
+        };
+        collectRangesLF(g->allgcopages);
+        collectRangesLF(g->allgcopages_cage);
+        collectRangesLF(g->allpages);
+        for (int i = 0; i < TAGGED_PAGESET_SIZE; ++i)
+            collectRangesLF(g->taggedpageset[i].allpages);
+        std::sort(rangesLF.begin(), rangesLF.end());
+        const auto rangeOk = [&](const void* ptr, size_t sz) -> bool
+        {
+            if (!ptr || sz == 0)
+                return false;
+            const uintptr_t b = reinterpret_cast<uintptr_t>(ptr);
+            size_t lo = 0, hi = rangesLF.size();
+            while (lo < hi)
+            {
+                const size_t mid = (lo + hi) / 2;
+                if (rangesLF[mid].first <= b)
+                    lo = mid + 1;
+                else
+                    hi = mid;
+            }
+            if (lo == 0)
+                return false;
+            return b + sz >= b && b + sz <= rangesLF[lo - 1].second;
+        };
+        std::vector<std::pair<GCObject*, uint8_t>> work;
+        work.reserve(65536);
+        std::unordered_map<GCObject*, uint8_t> depthOf;
+        uint8_t curDepth = 0;
+        const auto markObjD = [&](GCObject* o, uint8_t nd)
+        {
+            if (!o)
+                return;
+            const auto it = depthOf.find(o);
+            if (it != depthOf.end() && it->second <= nd)
+                return;
+            depthOf[o] = nd;
+            liveSet.insert(o);
+            work.push_back({o, nd});
+        };
+        const auto markObj = [&](GCObject* o) { markObjD(o, static_cast<uint8_t>(curDepth + 1)); };
+        const auto markRoot = [&](GCObject* o) { markObjD(o, 0); };
+        const auto markVal = [&](auto* v)
+        {
+            if (v && iscollectable(v))
+                markObj(gcvalue(v));
+        };
+
+        markRoot(reinterpret_cast<GCObject*>(g->mainthread));
+        markRoot(reinterpret_cast<GCObject*>(L));
+        markVal(&g->registry);
+        for (int i = 0; i < LUA_T_COUNT; ++i)
+        {
+            if (g->tmname[i])
+                markRoot(reinterpret_cast<GCObject*>(g->tmname[i]));
+            if (g->mt[i])
+                markRoot(reinterpret_cast<GCObject*>(g->mt[i]));
+        }
+        for (int i = 0; i < LUA_UTAG_LIMIT; ++i)
+        {
+            if (g->udatamt[i])
+                markRoot(reinterpret_cast<GCObject*>(g->udatamt[i]));
+        }
+        for (int i = 0; i < UTAG_INTERNAL_LIMIT; ++i)
+        {
+            if (g->udatadirectfields[i])
+                markRoot(reinterpret_cast<GCObject*>(g->udatadirectfields[i]));
+            markVal(&g->udatadirect[i].indextm);
+            markVal(&g->udatadirect[i].newindextm);
+            markVal(&g->udatadirect[i].namecalltm);
+        }
+        for (int i = 0; i < LUA_LUTAG_LIMIT; ++i)
+        {
+            if (g->lightuserdataname[i])
+                markRoot(reinterpret_cast<GCObject*>(g->lightuserdataname[i]));
+        }
+        if (g->builtinPcall)
+            markRoot(reinterpret_cast<GCObject*>(g->builtinPcall));
+        if (g->builtinXpcall)
+            markRoot(reinterpret_cast<GCObject*>(g->builtinXpcall));
+        // String table root intentionally skipped: strings are leaf objects
+        // that getgc never returns, and they have no edges to wanted types.
+        {
+            int guard = 0;
+            for (UpVal* uv = g->uvhead.u.open.next; uv && uv != &g->uvhead && guard++ < 100000; uv = uv->u.open.next)
+            {
+                if (!rangeOk(uv, sizeof(UpVal)))
+                    break;
+                markRoot(reinterpret_cast<GCObject*>(uv));
+            }
+        }
+
+        size_t wi = 0;
+        while (wi < work.size())
+        {
+            if (liveSet.size() > 2000000)
+                break;
+            GCObject* o = work[wi].first;
+            const uint8_t depth = work[wi].second;
+            ++wi;
+            if (depth >= 2)
+                continue;
+            curDepth = depth;
+            if (!rangeOk(o, 8))
+                continue;
+            switch (o->gch.tt)
+            {
+            case LUA_TTABLE:
+            {
+                auto* h = reinterpret_cast<LuaTable*>(o);
+                if (!rangeOk(h, sizeof(LuaTable)))
+                    break;
+                bool weakKey = false;
+                bool weakValue = false;
+                if (h->metatable)
+                {
+                    markObj(reinterpret_cast<GCObject*>(h->metatable));
+                    if (rangeOk(h->metatable, sizeof(LuaTable)))
+                    {
+                        if (const TValue* mode = gfasttm(g, h->metatable, TM_MODE))
+                        {
+                            if (ttisstring(mode))
+                            {
+                                TString* ts = tsvalue(mode);
+                                if (rangeOk(ts, offsetof(TString, data)) && ts->len <= 8 &&
+                                    rangeOk(ts, offsetof(TString, data) + ts->len + 1))
+                                {
+                                    for (unsigned int mi = 0; mi < ts->len; ++mi)
+                                    {
+                                        if (ts->data[mi] == 'k')
+                                            weakKey = true;
+                                        if (ts->data[mi] == 'v')
+                                            weakValue = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!weakValue && h->sizearray > 0 && h->array && h->sizearray <= (1 << 24) &&
+                    rangeOk(h->array, static_cast<size_t>(h->sizearray) * sizeof(TValue)))
+                {
+                    for (int i = 0; i < h->sizearray; ++i)
+                        markVal(&h->array[i]);
+                }
+                if (h->lsizenode > 0 && h->lsizenode <= 24 && h->node && h->node != &luaH_dummynode)
+                {
+                    const int nn = sizenode(h);
+                    if (rangeOk(h->node, static_cast<size_t>(nn) * sizeof(LuaNode)))
+                    {
+                        for (int i = 0; i < nn; ++i)
+                        {
+                            LuaNode* nd = h->node + i;
+                            if (ttisnil(gval(nd)))
+                                continue;
+                            if (!weakKey)
+                                markVal(gkey(nd));
+                            if (!weakValue)
+                                markVal(gval(nd));
+                        }
+                    }
+                }
+                break;
+                if (h->metatable)
+                    markObj(reinterpret_cast<GCObject*>(h->metatable));
+                if (h->sizearray > 0 && h->array && h->sizearray <= (1 << 24) &&
+                    rangeOk(h->array, static_cast<size_t>(h->sizearray) * sizeof(TValue)))
+                {
+                    for (int i = 0; i < h->sizearray; ++i)
+                        markVal(&h->array[i]);
+                }
+                if (h->lsizenode > 0 && h->lsizenode <= 24 && h->node && h->node != &luaH_dummynode)
+                {
+                    const int nn = sizenode(h);
+                    if (rangeOk(h->node, static_cast<size_t>(nn) * sizeof(LuaNode)))
+                    {
+                        for (int i = 0; i < nn; ++i)
+                        {
+                            LuaNode* nd = h->node + i;
+                            if (ttisnil(gval(nd)))
+                                continue;
+                            markVal(gkey(nd));
+                            markVal(gval(nd));
+                        }
+                    }
+                }
+                break;
+            }
+            case LUA_TFUNCTION:
+            {
+                auto* cl = reinterpret_cast<Closure*>(o);
+                if (!rangeOk(cl, sizeof(Closure)))
+                    break;
+                if (cl->env)
+                    markObj(reinterpret_cast<GCObject*>(cl->env));
+                if (cl->isC)
+                {
+                    if (TString* s = cl->c.debugname)
+                        markObj(reinterpret_cast<GCObject*>(s));
+                    const size_t need = offsetof(Closure, c.upvals) + static_cast<size_t>(cl->nupvalues) * sizeof(TValue);
+                    if (rangeOk(cl, need))
+                    {
+                        for (int i = 0; i < cl->nupvalues; ++i)
+                            markVal(&cl->c.upvals[i]);
+                    }
+                }
+                else
+                {
+                    if (cl->l.p)
+                        markObj(reinterpret_cast<GCObject*>(cl->l.p));
+                    const size_t need = offsetof(Closure, l.uprefs) + static_cast<size_t>(cl->nupvalues) * sizeof(TValue);
+                    if (rangeOk(cl, need))
+                    {
+                        for (int i = 0; i < cl->nupvalues; ++i)
+                            markVal(&cl->l.uprefs[i]);
+                    }
+                }
+                break;
+            }
+            case LUA_TTHREAD:
+            {
+                auto* th = reinterpret_cast<lua_State*>(o);
+                if (!rangeOk(th, offsetof(lua_State, gt) + sizeof(LuaTable*)))
+                    break;
+                if (th->gt)
+                    markObj(reinterpret_cast<GCObject*>(th->gt));
+                if (th->namecall)
+                    markObj(reinterpret_cast<GCObject*>(th->namecall));
+                if (th->finalizers)
+                    markObj(reinterpret_cast<GCObject*>(th->finalizers));
+                if (th->stack && th->top && th->top >= th->stack)
+                {
+                    const ptrdiff_t cnt = th->top - th->stack;
+                    const int cap = th->stacksize;
+                    if (cnt >= 0 && cnt <= cap && cnt <= (1 << 20) && rangeOk(th->stack, static_cast<size_t>(cnt) * sizeof(TValue)))
+                    {
+                        for (StkId s = th->stack; s < th->top; ++s)
+                            markVal(s);
+                    }
+                }
+                {
+                    int guard = 0;
+                    for (UpVal* uv = th->openupval; uv && guard++ < 100000; uv = uv->u.open.threadnext)
+                    {
+                        if (!rangeOk(uv, sizeof(UpVal)))
+                            break;
+                        markObj(reinterpret_cast<GCObject*>(uv));
+                    }
+                }
+                break;
+            }
+            case LUA_TPROTO:
+            {
+                auto* f = reinterpret_cast<Proto*>(o);
+                if (!rangeOk(f, sizeof(Proto)))
+                    break;
+                if (TString* s = f->source)
+                    markObj(reinterpret_cast<GCObject*>(s));
+                if (TString* s = f->debugname)
+                    markObj(reinterpret_cast<GCObject*>(s));
+                if (f->sizek > 0 && f->k && f->sizek <= (1 << 20) && rangeOk(f->k, static_cast<size_t>(f->sizek) * sizeof(TValue)))
+                {
+                    for (int i = 0; i < f->sizek; ++i)
+                        markVal(&f->k[i]);
+                }
+                if (f->sizeupvalues > 0 && f->upvalues && f->sizeupvalues <= (1 << 20) &&
+                    rangeOk(f->upvalues, static_cast<size_t>(f->sizeupvalues) * sizeof(TString*)))
+                {
+                    for (int i = 0; i < f->sizeupvalues; ++i)
+                    {
+                        if (f->upvalues[i])
+                            markObj(reinterpret_cast<GCObject*>(f->upvalues[i]));
+                    }
+                }
+                if (f->sizep > 0 && f->p && f->sizep <= (1 << 20) && rangeOk(f->p, static_cast<size_t>(f->sizep) * sizeof(Proto*)))
+                {
+                    for (int i = 0; i < f->sizep; ++i)
+                    {
+                        if (f->p[i])
+                            markObj(reinterpret_cast<GCObject*>(f->p[i]));
+                    }
+                }
+                if (f->sizelocvars > 0 && f->locvars && f->sizelocvars <= (1 << 20) &&
+                    rangeOk(f->locvars, static_cast<size_t>(f->sizelocvars) * sizeof(LocVar)))
+                {
+                    for (int i = 0; i < f->sizelocvars; ++i)
+                    {
+                        if (f->locvars[i].varname)
+                            markObj(reinterpret_cast<GCObject*>(f->locvars[i].varname));
+                    }
+                }
+                if (f->optimized)
+                    markObj(reinterpret_cast<GCObject*>(f->optimized));
+                if (f->deoptimized)
+                    markObj(reinterpret_cast<GCObject*>(f->deoptimized));
+                if (f->lazychunk && rangeOk(f->lazychunk, sizeof(LuauLazyChunk)))
+                {
+                    if (f->lazychunk->envt)
+                        markObj(reinterpret_cast<GCObject*>(f->lazychunk->envt));
+                    if (f->lazychunk->importenv)
+                        markObj(reinterpret_cast<GCObject*>(f->lazychunk->importenv));
+                }
+                break;
+            }
+            case LUA_TUSERDATA:
+            {
+                auto* u = reinterpret_cast<Udata*>(o);
+                if (!rangeOk(u, sizeof(Udata)))
+                    break;
+                if (LuaTable* mt = u->metatable)
+                    markObj(reinterpret_cast<GCObject*>(mt));
+                break;
+            }
+            case LUA_TUPVAL:
+            {
+                auto* uv = reinterpret_cast<UpVal*>(o);
+                if (!rangeOk(uv, sizeof(UpVal)))
+                    break;
+                if (uv->v && rangeOk(uv->v, sizeof(TValue)))
+                    markVal(uv->v);
+                break;
+            }
+            default:
+                break;
+            }
+        }
+    }
 
     lua_createtable(L, 8192, 0);
     lua_newtable(L);
@@ -917,49 +1563,80 @@ void PushGCObjects(lua_State* L, bool includeTables)
         lua_State* luaThread;
         bool includeTables;
         int itemsFound;
+        std::unordered_set<GCObject*>* seen;
+        int phase;
+        bool liveFirst;
+        std::unordered_set<GCObject*>* liveSet;
     } GCOContext;
 
-    auto GCContext = GCOContext{L, includeTables, 0};
+    auto GCContext = GCOContext{L, includeTables, 0, nullptr, 1, liveFirst, &liveSet};
 
-    const auto oldGCThreshold = L->global->GCthreshold;
-    L->global->GCthreshold = SIZE_MAX;
+    gcPauseBegin(L->global);
 
-    luaM_visitgco(L, &GCContext,
-                  [](void* ctx, lua_Page* page, GCObject* gcObj) -> bool
-                  {
-                      const auto context = static_cast<GCOContext*>(ctx);
-                      const auto luaThread = context->luaThread;
-
-                      if (isdead(luaThread->global, gcObj))
-                          return false;
-
-                      // Roblox's getgc(false) only yields functions; tables,
-                      // userdata, threads and buffers only show up when the
-                      // caller explicitly asks for the full collection.
-                      const auto gcObjectType = gcObj->gch.tt;
-                      if (gcObjectType == LUA_TFUNCTION ||
-                          (context->includeTables && (gcObjectType == LUA_TTABLE || gcObjectType == LUA_TUSERDATA ||
-                                                      gcObjectType == LUA_TTHREAD || gcObjectType == LUA_TBUFFER)))
+    // Page lists are mutated by allocations on other threads while walking,
+    // so repeat until a pass finds nothing new (bounded).
+    std::unordered_set<GCObject*> seen;
+    GCContext.seen = &seen;
+    const auto visitOnce = [&]()
+    {
+        luaM_visitgco(L, &GCContext,
+                      [](void* ctx, lua_Page* page, GCObject* gcObj) -> bool
                       {
-                          lua_rawcheckstack(luaThread, 2);
-                          luaThread->top->value.gc = gcObj;
-                          luaThread->top->tt = gcObjectType;
-                          incr_top(luaThread);
+                          const auto context = static_cast<GCOContext*>(ctx);
+                          const auto luaThread = context->luaThread;
 
-                          const auto newTableIndex = ++context->itemsFound;
-                          lua_rawseti(luaThread, -2, newTableIndex);
-                      }
+                          // No isdead filter: a just-allocated object can carry the
+                          // other white bit mid-cycle and look dead until marking
+                          // reaches it, yet its block is still valid (freed blocks
+                          // already read LUA_TNIL in visitpage, and the raised
+                          // GCthreshold above stops any sweep during the walk).
+                          const auto gcObjectType = gcObj->gch.tt;
+                          if (gcObjectType == LUA_TFUNCTION ||
+                              (context->includeTables &&
+                               (gcObjectType == LUA_TTABLE || gcObjectType == LUA_TTHREAD || gcObjectType == LUA_TUSERDATA ||
+                                gcObjectType == LUA_TBUFFER)))
+                          {
+                              if (context->liveFirst && context->phase == 0 &&
+                                  (!context->liveSet->count(gcObj) || isdead(luaThread->global, gcObj)))
+                                  return false;
+                              if (context->liveFirst && context->phase == 1 && !context->liveSet->count(gcObj))
+                                  return false;
+                              if (!context->seen->insert(gcObj).second)
+                                  return false;
 
-                      return false;
-                  });
+                              lua_rawcheckstack(luaThread, 2);
+                              luaThread->top->value.gc = gcObj;
+                              luaThread->top->tt = gcObjectType;
+                              incr_top(luaThread);
 
-    L->global->GCthreshold = oldGCThreshold;
+                              const auto newTableIndex = ++context->itemsFound;
+                              lua_rawseti(luaThread, -2, newTableIndex);
+                          }
+
+                          return false;
+                      });
+    };
+
+    for (int phase = liveFirst ? 0 : 1; phase < (liveFirst ? 3 : 2); ++phase)
+    {
+        GCContext.phase = phase;
+        for (int pass = 0; pass < 4; ++pass)
+        {
+            const int before = GCContext.itemsFound;
+            visitOnce();
+            if (GCContext.itemsFound == before)
+                break;
+        }
+    }
+
+    gcPauseExtend();
 }
 
 int getgc(lua_State* L)
 {
     ScopedPerfTimer perfTimer("getgc");
-    PushGCObjects(L, luaL_optboolean(L, 1, false));
+    const bool includeTables = luaL_optboolean(L, 1, false);
+    PushGCObjects(L, includeTables, includeTables);
     return 1;
 };
 
@@ -1003,6 +1680,7 @@ int getrenv(lua_State* L)
 
 void PushTable(lua_State* L, LuaTable* Table)
 {
+    lua_rawcheckstack(L, 2);
     luaC_threadbarrier(L);
     sethvalue(L, L->top, Table);
     incr_top(L);
@@ -1010,13 +1688,34 @@ void PushTable(lua_State* L, LuaTable* Table)
 
 int getcallingscript(lua_State* L)
 {
+    // A stale or reused CallInfo can carry a non-stack func slot;
+    // ttisfunction(Frame->func) would dereference it. Bound the walk to
+    // this thread's own ci array and stack allocation first.
+    if (!L || !L->base_ci || !L->end_ci || L->ci < L->base_ci || L->ci >= L->end_ci)
+    {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    const StkId stackLo = L->stack;
+    const StkId stackHi = stackLo ? stackLo + L->stacksize : stackLo;
+    const auto readable = [](const void* p) -> bool
+    {
+        if (!p)
+            return false;
+        MEMORY_BASIC_INFORMATION mbi{};
+        return VirtualQuery(p, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_COMMIT &&
+               !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+    };
+
     for (CallInfo* Frame = L->ci; Frame >= L->base_ci; --Frame)
     {
-        if (!ttisfunction(Frame->func))
+        // The base frame carries no function; ttisfunction dereferences it.
+        if (!Frame->func || Frame->func < stackLo || Frame->func >= stackHi || !ttisfunction(Frame->func))
             continue;
 
         Closure* Function = clvalue(Frame->func);
-        if (!Function->env)
+        if (!Function || !readable(Function) || !Function->env || !readable(Function->env))
             continue;
 
         PushTable(L, Function->env);
@@ -1499,9 +2198,6 @@ int getallthreads(lua_State* L)
         for (char* pos = start; pos != end; pos += block)
         {
             GCObject* gco = reinterpret_cast<GCObject*>(pos);
-
-            if (isdead(g, gco))
-                continue;
 
             if (gco->gch.tt != LUA_TTHREAD)
                 continue;

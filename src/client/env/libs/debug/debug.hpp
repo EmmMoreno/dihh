@@ -40,5 +40,10 @@ int debug_getregistry(lua_State* L);
 int debug_setinfo(lua_State* L);
 int debug_validlevel(lua_State* L);
 
+// ProtoProxy support
+bool debug_is_proto_proxy(lua_State* L, int idx);
+int push_proto_proxy_info(lua_State* L, int proxyIdx, const char* options);
+Proto* debug_proto_proxy_proto(lua_State* L, int idx); // nullptr if not a ProtoProxy
+
 void register_lib(lua_State* L);
 } // namespace Debug

@@ -491,79 +491,18 @@ int getthreadidentity(lua_State* L)
     lua_pushinteger(L, L->userdata->Identity);
     return 1;
 }
-static int g_genvProxyRef = LUA_NOREF;
-static global_State* g_genvProxyGlobal = nullptr;
-static LuaTable* g_genvProxyGt = nullptr;
-
+// Shared executor globals: `_G`, `getgenv()` and the globals injected by
+// `make_global` all resolve against `Shared::ExploitThread->gt`. Returning
+// the table itself (rather than a proxy wrapper) keeps `_G == getgenv()`
+// true and lets `pairs` iterate every global, which is what scripts rely on.
 int getgenv(lua_State* L)
 {
     lua_State* Owner = Shared::ExploitThread;
     if (Owner && Owner->gt && Owner->global == L->global)
     {
-        if (g_genvProxyGlobal != L->global || g_genvProxyGt != Owner->gt)
-        {
-            g_genvProxyRef = LUA_NOREF;
-            g_genvProxyGlobal = L->global;
-            g_genvProxyGt = Owner->gt;
-        }
-
-        if (g_genvProxyRef == LUA_NOREF)
-        {
-            lua_rawcheckstack(L, 6);
-            luaC_threadbarrier(L);
-
-            lua_newtable(L);
-            const int proxyIdx = lua_gettop(L);
-
-            lua_newtable(L);
-            const int mtIdx = lua_gettop(L);
-
-            sethvalue(L, L->top, Owner->gt);
-            incr_top(L);
-            const int gtIdx = lua_gettop(L);
-
-            lua_pushstring(L, "__index");
-            lua_pushvalue(L, gtIdx);
-            lua_rawset(L, mtIdx);
-
-            lua_pushstring(L, "__newindex");
-            lua_pushvalue(L, gtIdx);
-            lua_pushcclosure(
-                L,
-                [](lua_State* LS) -> int
-                {
-                    if (lua_type(LS, 2) == LUA_TSTRING && std::strcmp(lua_tostring(LS, 2), "getoriginalenv") == 0)
-                        luaL_error(LS, "getoriginalenv is read-only");
-                    lua_pushvalue(LS, 2);
-                    lua_pushvalue(LS, 3);
-                    lua_settable(LS, lua_upvalueindex(1));
-                    return 0;
-                },
-                "genv_proxy_newindex", 1);
-            lua_rawset(L, mtIdx);
-
-            lua_pushstring(L, "__iter");
-            lua_pushvalue(L, gtIdx);
-            lua_pushcclosure(
-                L,
-                [](lua_State* LS) -> int
-                {
-                    lua_getglobal(LS, "next");
-                    lua_pushvalue(LS, lua_upvalueindex(1));
-                    lua_pushnil(LS);
-                    return 3;
-                },
-                "genv_proxy_iter", 1);
-            lua_rawset(L, mtIdx);
-
-            lua_pop(L, 1);
-            lua_setmetatable(L, proxyIdx);
-
-            g_genvProxyRef = lua_ref(L, -1);
-            lua_pop(L, 1);
-        }
-
-        lua_getref(L, g_genvProxyRef);
+        luaC_threadbarrier(L);
+        sethvalue(L, L->top, Owner->gt);
+        incr_top(L);
         return 1;
     }
 
@@ -1622,6 +1561,77 @@ int saveinstance(lua_State* L)
     return 1;
 }
 
+int saveplace(lua_State* L)
+{
+    if (lua_istable(L, 1))
+    {
+        std::string pathCopy;
+        lua_getfield(L, 1, ("FilePath"));
+        if (lua_isstring(L, -1))
+            pathCopy = lua_tostring(L, -1);
+        lua_pop(L, 1);
+        if (pathCopy.empty())
+        {
+            lua_getfield(L, 1, ("FileName"));
+            if (lua_isstring(L, -1))
+                pathCopy = lua_tostring(L, -1);
+            lua_pop(L, 1);
+        }
+        bool noscripts = false;
+        bool hasNoscripts = false;
+        lua_getfield(L, 1, ("noscripts"));
+        if (lua_isboolean(L, -1))
+        {
+            noscripts = lua_toboolean(L, -1) != 0;
+            hasNoscripts = true;
+        }
+        lua_pop(L, 1);
+
+        lua_settop(L, 0);
+        lua_pushnil(L);
+        lua_newtable(L);
+        if (!pathCopy.empty())
+        {
+            lua_pushlstring(L, pathCopy.c_str(), pathCopy.size());
+            lua_setfield(L, -2, ("FileName"));
+        }
+        if (hasNoscripts)
+        {
+            lua_pushboolean(L, noscripts);
+            lua_setfield(L, -2, ("noscripts"));
+        }
+        saveinstance(L);
+        lua_settop(L, 0);
+        return 0;
+    }
+
+    saveinstance(L);
+    lua_settop(L, 0);
+    return 0;
+}
+
+int saveinstanceoptions_new(lua_State* L)
+{
+    lua_newtable(L);
+    lua_pushstring(L, (""));
+    lua_setfield(L, -2, ("FilePath"));
+    lua_pushstring(L, (""));
+    lua_setfield(L, -2, ("FileName"));
+    const char* const boolFields[] = {("IgnoreArchivable"), ("SavePlayerCharacters"), ("SavePlayers"),
+                                      ("DisableCompression"), ("DecompileScripts"), ("SaveNonCreatable"),
+                                      ("SaveNilInstances"), ("CopyToClipboard"), ("noscripts")};
+    for (const char* field : boolFields)
+    {
+        lua_pushboolean(L, false);
+        lua_setfield(L, -2, field);
+    }
+    lua_newtable(L);
+    lua_setfield(L, -2, ("IgnoreList"));
+    lua_newtable(L);
+    lua_setfield(L, -2, ("DecompilerOptions"));
+    return 1;
+}
+
 // Registration
 static int g_originalEnvRef = LUA_NOREF;
 static global_State* g_originalEnvGlobal = nullptr;
@@ -2303,6 +2313,11 @@ void register_lib(lua_State* L)
     Environment->make_global(L, ("getgenv"), getgenv, Miscellaneous::funcnameinc++);
     Environment->make_global(L, ("decompile"), decompile, Miscellaneous::funcnameinc++);
     Environment->make_global(L, ("saveinstance"), saveinstance, Miscellaneous::funcnameinc++);
+    Environment->make_global(L, ("saveplace"), saveplace, Miscellaneous::funcnameinc++);
+    lua_newtable(L);
+    lua_pushcfunction(L, saveinstanceoptions_new, ("SaveInstanceOptions.new"));
+    lua_setfield(L, -2, ("new"));
+    lua_setglobal(L, ("SaveInstanceOptions"));
     Environment->make_global(L, ("identifyexecutor"), identifyexecutor, Miscellaneous::funcnameinc++);
     Environment->make_global(L, ("getexecutorname"), getexecutorname, Miscellaneous::funcnameinc++);
     Environment->make_global(L, ("getexecutorversion"), getexecutorversion, Miscellaneous::funcnameinc++);
@@ -2324,11 +2339,70 @@ void register_lib(lua_State* L)
                               {("clearteleportqueue"), ("clear_teleport_queue"), ("clearqueueonteleport")});
     Environment->make_aliases(L, gethui, Miscellaneous::funcnameinc,
                               {("gethui"), ("get_hidden_ui"), ("get_hidden_gui")});
-    Environment->make_global(L, ("getoriginalenv"), getoriginalenv, Miscellaneous::funcnameinc++);
-    lua_getglobal(L, ("getoriginalenv"));
-    if (lua_isfunction(L, -1))
-        Closures::ProtectedClosures.insert(clvalue(luaA_toobject(L, -1)));
-    lua_pop(L, 1);
+    // Register `getoriginalenv` without storing it in shared globals: a plain
+    // shared key can be overwritten (existing keys bypass __newindex). Instead
+    // the shared metatable serves it from __index and rejects assignment.
+    {
+        lua_pushcclosure(L, getoriginalenv, ("getoriginalenv"), 0);
+        const int getOriginalEnvIdx = lua_gettop(L);
+        Closures::ProtectedClosures.insert(clvalue(luaA_toobject(L, getOriginalEnvIdx)));
+
+        // (No shared key was registered; assignment to `getoriginalenv`
+        //  will reach __newindex on an absent key.)
+
+        if (lua_getmetatable(L, LUA_GLOBALSINDEX))
+        {
+            const int mtIdx = lua_gettop(L);
+            lua_setreadonly(L, mtIdx, false);
+
+            // Original __index value saved as upvalue; serve getoriginalenv first.
+            lua_getfield(L, mtIdx, ("__index")); // original __index
+            lua_pushvalue(L, getOriginalEnvIdx); // getoriginalenv
+            lua_pushcclosure(
+                L,
+                [](lua_State* LS) -> int
+                {
+                    if (lua_type(LS, 2) == LUA_TSTRING && std::strcmp(lua_tostring(LS, 2), ("getoriginalenv")) == 0)
+                    {
+                        lua_pushvalue(LS, lua_upvalueindex(2));
+                        return 1;
+                    }
+                    if (lua_type(LS, lua_upvalueindex(1)) == LUA_TTABLE)
+                    {
+                        lua_pushvalue(LS, lua_upvalueindex(1));
+                        lua_pushvalue(LS, 2);
+                        lua_gettable(LS, -2);
+                        return 1;
+                    }
+                    lua_pushvalue(LS, lua_upvalueindex(1));
+                    lua_pushvalue(LS, 1);
+                    lua_pushvalue(LS, 2);
+                    lua_call(LS, 2, 1);
+                    return 1;
+                },
+                ("shared_index"), 2);
+            lua_setfield(L, mtIdx, ("__index"));
+
+            lua_pushcclosure(
+                L,
+                [](lua_State* LS) -> int
+                {
+                    if (lua_type(LS, 2) == LUA_TSTRING && std::strcmp(lua_tostring(LS, 2), ("getoriginalenv")) == 0)
+                        luaL_error(LS, ("getoriginalenv is read-only"));
+                    lua_pushvalue(LS, 2);
+                    lua_pushvalue(LS, 3);
+                    lua_rawset(LS, 1);
+                    return 0;
+                },
+                ("shared_newindex"), 0);
+            lua_setfield(L, mtIdx, ("__newindex"));
+
+            lua_setreadonly(L, mtIdx, true);
+            lua_pop(L, 1); // metatable
+        }
+
+        lua_pop(L, 1); // getoriginalenv pushed at start
+    }
 
     Environment->make_global(L, ("getobjectreferences"), getobjectreferences, Miscellaneous::funcnameinc++);
     Environment->make_global(L, ("getfunctionreferences"), getfunctionreferences, Miscellaneous::funcnameinc++);
@@ -2354,9 +2428,6 @@ void register_lib(lua_State* L)
 
 void ResetLibraryState()
 {
-    g_genvProxyRef = LUA_NOREF;
-    g_genvProxyGlobal = nullptr;
-    g_genvProxyGt = nullptr;
     g_originalEnvRef = LUA_NOREF;
     g_originalEnvGlobal = nullptr;
 }

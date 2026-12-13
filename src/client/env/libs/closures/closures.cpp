@@ -1,6 +1,7 @@
 #include "client/env/libs/closures/closures.hpp"
 
 #include "client/env/env.hpp"
+#include "client/env/libs/debug/Debug.hpp"
 #include "core/execution/execution.hpp"
 #include "core/scheduler/scheduler.hpp"
 
@@ -125,8 +126,20 @@ static bool RestoreSingleProto(lua_State* L, Proto* target)
 
 int hookproto(lua_State* L)
 {
-    luaL_checktype(L, 1, LUA_TFUNCTION);
     luaL_checktype(L, 2, LUA_TFUNCTION);
+
+    // debug.getproto inactive protos are ProtoProxy userdata; accept them.
+    if (Proto* proxyProto = Debug::debug_proto_proxy_proto(L, 1))
+    {
+        Proto* direct = proxyProto;
+        Proto* origin = ResolveProtoOrigin(direct);
+        PatchSingleProto(L, origin, 2);
+        if (direct != origin)
+            PatchSingleProto(L, direct, 2);
+        return 0;
+    }
+
+    luaL_checktype(L, 1, LUA_TFUNCTION);
 
     Closure* protoCl = to_closure(L, 1);
     if (!protoCl || protoCl->isC || !protoCl->l.p)
@@ -142,6 +155,15 @@ int hookproto(lua_State* L)
 
 int isprotohooked(lua_State* L)
 {
+    Proto* proxyProto = Debug::debug_proto_proxy_proto(L, 1);
+    if (proxyProto)
+    {
+        Proto* origin = ResolveProtoOrigin(proxyProto);
+        const bool proxyHooked = (origin && HookedProtos.contains(origin)) || HookedProtos.contains(proxyProto);
+        lua_pushboolean(L, proxyHooked ? 1 : 0);
+        return 1;
+    }
+
     luaL_checktype(L, 1, LUA_TFUNCTION);
     Closure* protoCl = to_closure(L, 1);
     Proto* origin = (protoCl && !protoCl->isC && protoCl->l.p) ? ResolveProtoOrigin(protoCl->l.p) : nullptr;
@@ -152,6 +174,17 @@ int isprotohooked(lua_State* L)
 
 int restoreproto(lua_State* L)
 {
+    if (Proto* proxyProto = Debug::debug_proto_proxy_proto(L, 1))
+    {
+        Proto* direct = proxyProto;
+        Proto* origin = ResolveProtoOrigin(direct);
+        const bool restoredOrigin = RestoreSingleProto(L, origin);
+        const bool restoredDirect = (direct != origin) ? RestoreSingleProto(L, direct) : false;
+        if (!restoredOrigin && !restoredDirect)
+            luaL_error(L, ("restoreproto: proto is not hooked"));
+        return 0;
+    }
+
     luaL_checktype(L, 1, LUA_TFUNCTION);
     Closure* protoCl = to_closure(L, 1);
     if (!protoCl || protoCl->isC || !protoCl->l.p)
@@ -185,6 +218,7 @@ void register_lib(lua_State* L)
     Environment->make_global(L, "newcclosure", Closures::newcclosure, funcnameinc++);
     Environment->make_global(L, "newlclosure", Closures::newlclosure, funcnameinc++);
     Environment->make_global(L, "isnewcclosure", Closures::isnewcclosure, funcnameinc++);
+    Environment->make_global(L, "iscustomcclosure", Closures::isnewcclosure, funcnameinc++);
     Environment->make_global(L, "restorefunction", Closures::restorefunction, funcnameinc++);
     Environment->make_global(L, "restorefunc", Closures::restorefunction, funcnameinc++);
     Environment->make_global(L, "isfunctionhooked", Closures::isfunctionhooked, funcnameinc++);

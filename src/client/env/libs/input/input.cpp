@@ -532,8 +532,7 @@ int Input::mousescroll(lua_State* L)
     // Mirror the message for handlers that read wParam: the injected wheel only
     // updates the input queue, and window-proc based code never sees it.
     POINT cursor{};
-    GetCursorPos(&cursor);
-    ScreenToClient(hwnd, &cursor);
+    GetCursorPos(&cursor);   // screen coordinates for WM_MOUSEWHEEL
 
     PostMessageA(hwnd, WM_MOUSEWHEEL, MAKEWPARAM(0, static_cast<WORD>(delta * WHEEL_DELTA)),
                  MAKELPARAM(cursor.x, cursor.y));

@@ -44,7 +44,7 @@
     <Import Project="third_party\third_party.props" />
   </ImportGroup>
   <PropertyGroup Label="UserMacros">
-    <OrionVersion Condition="'$(OrionVersion)' == ''">1.2.3</OrionVersion>
+    <OrionVersion Condition="'$(OrionVersion)' == ''">1.2.4</OrionVersion>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Platform)'=='x64'">
     <TargetName>Module</TargetName>
@@ -108,6 +108,7 @@
     <ClCompile Include="src\client\env\libs\debug\debug.cpp" />
     <ClCompile Include="src\client\env\libs\drawing\drawing.cpp" />
     <ClCompile Include="src\client\env\libs\drawing\helpers\immediate.cpp" />
+    <ClCompile Include="src\client\env\libs\emu\emu.cpp" />
     <ClCompile Include="src\client\env\libs\file_dialog\file_dialog.cpp" />
     <ClCompile Include="src\client\env\libs\filesystem\filesystem.cpp" />
     <ClCompile Include="src\client\env\libs\http\helpers\gzip.cpp" />
@@ -130,7 +131,9 @@
     <ClCompile Include="src\core\communication\communication.cpp" />
     <ClCompile Include="src\core\diagnostics\crash_handler.cpp" />
     <ClCompile Include="src\core\diagnostics\log.cpp" />
+    <ClCompile Include="src\core\emulator\emu_bridge.cpp" />
     <ClCompile Include="src\core\execution\execution.cpp" />
+    <ClCompile Include="src\core\features\feature_gates.cpp" />
     <ClCompile Include="src\core\scheduler\scheduler.cpp" />
     <ClCompile Include="src\core\updater\updater.cpp" />
     <ClCompile Include="src\entry.cpp" />
@@ -186,7 +189,10 @@
     <ClInclude Include="src\core\communication\communication.hpp" />
     <ClInclude Include="src\core\diagnostics\crash_handler.hpp" />
     <ClInclude Include="src\core\diagnostics\log.hpp" />
+    <ClInclude Include="src\core\emulator\emu_api.hpp" />
+    <ClInclude Include="src\core\emulator\emu_bridge.hpp" />
     <ClInclude Include="src\core\execution\execution.hpp" />
+    <ClInclude Include="src\core\features\feature_gates.hpp" />
     <ClInclude Include="src\core\globals.hpp" />
     <ClInclude Include="src\core\roblox\offsets\client.hpp" />
     <ClInclude Include="src\core\roblox\offsets\fflags.hpp" />

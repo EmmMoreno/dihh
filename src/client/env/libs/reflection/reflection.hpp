@@ -20,6 +20,7 @@ struct CallbackRecord
 {
     int FunctionRef = LUA_NOREF;
     uint64_t Generation = 0;
+    int ThreadRef = LUA_NOREF;
 };
 
 extern std::unordered_map<uintptr_t, std::unordered_map<uintptr_t, bool>> scriptable_overrides;
@@ -83,6 +84,8 @@ int sethiddenproperty(lua_State* L);
 int gethiddenproperties(lua_State* L);
 int getproperties(lua_State* L);
 int getcallbackvalue(lua_State* L);
+int getcallbackthread(lua_State* L);
+int geteventmember(lua_State* L);
 int setcallbackvalue(lua_State* L);
 int getpcd(lua_State* L);
 

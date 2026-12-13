@@ -1,6 +1,7 @@
 #include "renderer/ui/ui.hpp"
 
 #include "core/diagnostics/log.hpp"
+#include "core/features/feature_gates.hpp"
 #include "core/globals.hpp"
 #include "core/module_info.hpp"
 #include "core/scheduler/scheduler.hpp"
@@ -1264,6 +1265,24 @@ void module::core::graphics::ui::c_ui::draw()
                     if (Checkbox("##antiafk", &afk))
                         antiafk::set_enabled(afk);
                     TextDisabled("Prevent idle disconnect while in game");
+                    Separator();
+                    Spacing();
+
+                    bool oth_enabled = FeatureGates::OthEnabled();
+                    Text("OTH library");
+                    SameLine(content_w - 24.0f * scale);
+                    if (Checkbox("##oth_enabled", &oth_enabled))
+                        FeatureGates::SetOthEnabled(oth_enabled);
+                    TextDisabled("Applies next inject / teleport; hookfunction stays enabled");
+                    Separator();
+                    Spacing();
+
+                    bool raknet_enabled = FeatureGates::RaknetEnabled();
+                    Text("RakNet library");
+                    SameLine(content_w - 24.0f * scale);
+                    if (Checkbox("##raknet_enabled", &raknet_enabled))
+                        FeatureGates::SetRaknetEnabled(raknet_enabled);
+                    TextDisabled("Applies next inject / teleport; packet hooks stay off when disabled");
                     Separator();
                     Spacing();
 

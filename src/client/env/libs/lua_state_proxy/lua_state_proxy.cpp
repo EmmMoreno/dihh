@@ -3,6 +3,7 @@
 #include "client/env/env.hpp"
 #include "core/globals.hpp"
 #include "core/roblox/offsets/update.hpp"
+#include "core/scheduler/scheduler.hpp"
 
 #include <lgc.h>
 #include <lmem.h>
@@ -73,6 +74,11 @@ static void PushProxy(lua_State* L, lua_State* target, bool isActor)
 
     luaL_getmetatable(L, kProxyMeta);
     lua_setmetatable(L, -2);
+}
+
+void PushProxyForState(lua_State* L, lua_State* target, bool isActor)
+{
+    PushProxy(L, target, isActor);
 }
 
 // Get or create a Signal Event for a proxy. Pushes Event on stack.
@@ -253,6 +259,42 @@ int L_GetLuaState(lua_State* L)
     {
         PushProxy(L, L, false);
         return 1;
+    }
+
+    if (lua_isuserdata(L, 1))
+    {
+        void* ud = lua_touserdata(L, 1);
+        const uintptr_t actorPtr = ud ? *reinterpret_cast<const uintptr_t*>(ud) : 0;
+        const uintptr_t scriptContext = actorPtr ? task_scheduler::GetScriptContext(Shared::LastDataModel) : 0;
+        lua_State* found = nullptr;
+        if (scriptContext && actorPtr)
+        {
+            __try
+            {
+                found = task_scheduler::GetLuaState(scriptContext, 0, actorPtr);
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                found = nullptr;
+            }
+        }
+        bool usable = false;
+        if (found)
+        {
+            __try
+            {
+                usable = found->tt == LUA_TTHREAD && found->global != L->global;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+                usable = false;
+            }
+        }
+        if (usable)
+        {
+            PushProxy(L, found, true);
+            return 1;
+        }
     }
 
     lua_pushnil(L);
