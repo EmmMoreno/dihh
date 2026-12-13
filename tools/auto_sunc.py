@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Automated sUNC runner for this workspace (Bloxstrap + emulator + module).
-- Deploys latest Module.dll to Bloxstrap version dir
+Automated sUNC runner for this workspace.
+- Deploys latest Module.dll to the Roblox directory (--roblox-dir / ROBLOX_DIR)
 - Launches Roblox place 90441122676618
 - Waits for module (port 6969), injects readiness + sUNC script
 - Monitors player log for progress/results, detects disconnect/exit/timeout
@@ -26,20 +26,14 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 PLACE_ID = 90441122676618  # official sUNC testing place
-DEFAULT_VERSION = "version-a6be0dc9d0dd480e"  # must match the Bloxstrap version dir in use
-_EXPLOITSTRAP_ENV = os.environ.get("EXPLOITSTRAP", "")
-EXPLOITSTRAP: Path | None = Path(_EXPLOITSTRAP_ENV).expanduser() if _EXPLOITSTRAP_ENV else None
-_VERSION_DIR_ENV = os.environ.get("EXPLOITSTRAP_VERSION_DIR", "")
-VERSION_DIR: Path | None = (
-    Path(_VERSION_DIR_ENV).expanduser() if _VERSION_DIR_ENV
-    else EXPLOITSTRAP / "Versions" / DEFAULT_VERSION if EXPLOITSTRAP else None
-)
+_ROBLOX_DIR_ENV = os.environ.get("ROBLOX_DIR", "")
+VERSION_DIR: Path | None = Path(_ROBLOX_DIR_ENV).expanduser() if _ROBLOX_DIR_ENV else None
 PLAYER_LOGS = Path(os.environ.get("LOCALAPPDATA", "")) / "Roblox" / "logs"
 MODULE_SRC = ROOT / "Module" / "x64" / "Release" / "Module.dll"
 TOKEN_PATH = Path(os.environ.get("LOCALAPPDATA", "")) / "Orion" / "port.token"
 DECOMPILER_SRC = ROOT / "Module" / "Dependencies" / "Tovek" / "decompiler.exe"
-OFFICIAL_SCRIPT = ROOT / "Module" / ".maintenance" / "sunc-official.lua"
-OUT_DIR = ROOT / "Module" / ".maintenance"
+OFFICIAL_SCRIPT = ROOT / "tests" / "sunc.lua"
+OUT_DIR = ROOT / "logs"
 EXPECTED_CHECKS = 86
 
 
@@ -108,9 +102,9 @@ def deploy() -> dict:
     if not MODULE_SRC.is_file():
         raise RuntimeError(f"Missing built module: {MODULE_SRC}")
     if VERSION_DIR is None:
-        raise RuntimeError("set EXPLOITSTRAP (or EXPLOITSTRAP_VERSION_DIR) to the Bloxstrap install to deploy to")
+        raise RuntimeError("set ROBLOX_DIR (or pass --roblox-dir) to the Roblox directory to deploy to")
     if not VERSION_DIR.is_dir():
-        raise RuntimeError(f"Missing Bloxstrap version dir: {VERSION_DIR}")
+        raise RuntimeError(f"Missing Roblox dir: {VERSION_DIR}")
     subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
          f"Copy-Item -LiteralPath '{MODULE_SRC}' -Destination '{VERSION_DIR / 'module.dll'}' -Force; "
@@ -230,7 +224,16 @@ def send_script_bytes(data: bytes) -> None:
         s.sendall(struct.pack("!I", len(data)) + data)
 
 
-def launch_place(place_id: int) -> None:
+def launch_place(place_id: int, roblox_dir: Path | None = None) -> None:
+    target_dir = roblox_dir or VERSION_DIR
+    if target_dir is not None:
+        exe = target_dir / "RobloxPlayerBeta.exe"
+        if exe.is_file():
+            import ctypes
+            ctypes.windll.shell32.ShellExecuteW(
+                None, "open", str(exe), f"roblox://experiences/start?placeId={place_id}", str(exe.parent), 1
+            )
+            return
     os.startfile(f"roblox://experiences/start?placeId={place_id}")
 
 
@@ -244,10 +247,10 @@ def find_player_log(start_time: float) -> Path | None:
     return max(cands, key=lambda p: p.stat().st_mtime)
 
 
-def run_once(script_path: Path, timeout: int, run_id: str) -> dict:
+def run_once(script_path: Path, timeout: int, run_id: str, roblox_dir: Path | None = None) -> dict:
     start_time = time.time()
     kill_roblox()
-    launch_place(PLACE_ID)
+    launch_place(PLACE_ID, roblox_dir=roblox_dir)
     log(f"launched place {PLACE_ID}")
 
     # wait for process
@@ -302,6 +305,8 @@ def run_once(script_path: Path, timeout: int, run_id: str) -> dict:
 
         wait_until = time.monotonic() + 180
         while time.monotonic() < wait_until:
+            if not process_alive(pid):
+                raise RuntimeError("Roblox process exited")
             candidate = find_player_log(start_time)
             if candidate:
                 text = tail.read(candidate)
@@ -369,17 +374,36 @@ def run_once(script_path: Path, timeout: int, run_id: str) -> dict:
             for index, line in enumerate(lines):
                 if index in printed:
                     continue
-                if "SUNCIO" in line or "✅" in line or "❌" in line or "⛔" in line or "success rate" in line or "https://r.sunc.su/" in line or "UNC Summary" in line or "tests failed" in line or "globals are missing" in line or "Completed in" in line or "⏱️" in line:
-                    safe_print(line)
-                    printed.add(index)
-            # completion heuristics: SUNCIO-DONE or summary line seen
+                safe_print(line)
+                printed.add(index)
+            # completion heuristics: SUNCIO-DONE, "Finished the test in ...", or summary line seen
             has_done = any(l.strip() == "SUNCIO-DONE" or l.strip().startswith("SUNCIO-DONE") for l in lines)
+            has_finished = any("finished the test in" in l.lower() or "finished in" in l.lower() for l in lines)
             has_summary = bool(summaries)
-            if has_done or (has_summary and checks_seen >= 1):
-                # the suite publishes its r.sunc.su link after the summary
-                time.sleep(30)
-                output = tail.read(player_log)
-                lines, checks, summaries = parse_report(output)
+            if has_done or has_finished or (has_summary and checks_seen >= 1):
+                # give the suite a brief window to flush its r.sunc.su link if not yet printed
+                link_deadline = time.monotonic() + (5.0 if has_finished else 15.0)
+                while time.monotonic() < link_deadline:
+                    output = tail.read(player_log)
+                    lines, checks, summaries = parse_report(output)
+                    for index, line in enumerate(lines):
+                        if index not in printed:
+                            safe_print(line)
+                            printed.add(index)
+                    if any(re.search(r"(?:https?://)?r\.sunc\.su/\w+", l) for l in lines):
+                        break
+                    time.sleep(1.0)
+                console_log_path = OUT_DIR / f"{run_id}.log"
+                try:
+                    OUT_DIR.mkdir(parents=True, exist_ok=True)
+                    console_log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                except Exception:
+                    pass
+                finished_in = next(
+                    (float(m.group(1)) for l in lines
+                     if (m := re.search(r"finished(?:\s+the\s+test)?\s+in\s+(\d+(?:\.\d+)?)", l, re.I))),
+                    None,
+                )
                 report = {
                     "status": "completed",
                     "run_id": run_id,
@@ -387,11 +411,14 @@ def run_once(script_path: Path, timeout: int, run_id: str) -> dict:
                     "checks_received": len(checks),
                     "failed_checks": [name for _, sym, name in checks if sym in ("❌", "⛔")],
                     "has_done_marker": any("SUNCIO-DONE" in l for l in lines),
+                    "has_finished_marker": finished_in is not None or any("finished the test in" in l.lower() or "finished in" in l.lower() for l in lines),
+                    "finished_in": finished_in,
                     "result_link": next((m.group(0) for l in lines
-                                         if (m := re.search(r"https://r\.sunc\.su/\w+", l))), None),
+                                         if (m := re.search(r"(?:https?://)?r\.sunc\.su/\w+", l))), None),
                     "freeze_events": freeze_events,
                     "max_not_responding_sec": round(max_not_responding, 2),
                     "player_log": str(player_log) if player_log else None,
+                    "console_log": str(console_log_path),
                 }
                 if summaries:
                     _, percent, passed, total = summaries[-1]
@@ -412,6 +439,8 @@ def main() -> int:
     ap.add_argument("--no-deploy", action="store_true")
     ap.add_argument("--build", action="store_true")
     ap.add_argument("--place-id", type=int, default=PLACE_ID)
+    ap.add_argument("--roblox-dir", type=Path, default=VERSION_DIR,
+                    help="Directory containing RobloxPlayerBeta.exe (or set ROBLOX_DIR)")
     ap.add_argument("--finish-log", type=Path,
                     help="Finish a stuck run: inject the missing summary from an existing player log")
     ap.add_argument("--keep-open", action="store_true",
@@ -458,7 +487,7 @@ def main() -> int:
                 if not args.no_deploy:
                     info = deploy()
                     log(f"deployed module: {info['bytes']} bytes")
-                report = run_once(args.script, args.timeout, run_id)
+                report = run_once(args.script, args.timeout, run_id, roblox_dir=args.roblox_dir)
                 report["completed_utc"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
                 log(f"RESULT: {json.dumps(report, ensure_ascii=False)}")
             except Exception as e:

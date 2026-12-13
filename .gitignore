@@ -56,5 +56,6 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 .freebuff/
+logs/
 prompt.txt
 PLAN.md

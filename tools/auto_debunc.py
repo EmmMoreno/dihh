@@ -16,16 +16,18 @@ import time
 from auto_sunc import (
     LogTail,
     ROOT,
+    console_lines,
     kill_roblox,
     launch_place,
     find_player_log,
     process_alive,
     port_ready,
+    safe_print,
     send_script_bytes,
 )
 
-SCRIPT = ROOT / "Module" / ".maintenance" / "auto_tests" / "run_debunc.lua"
-OUT_DIR = ROOT / "Module" / ".maintenance"
+SCRIPT = ROOT / "tests" / "debunc.lua"
+OUT_DIR = ROOT / "logs"
 PLACE_ID = 90441122676618
 
 READINESS = (
@@ -59,10 +61,11 @@ def parse(output: str) -> dict:
     }
 
 
-def run_once(script: Path, timeout: int, run_id: str) -> dict:
+def run_once(script: Path, timeout: int, run_id: str, roblox_dir: Path | None = None,
+             out_dir: Path = OUT_DIR) -> dict:
     start = time.time()
     kill_roblox()
-    launch_place(PLACE_ID)
+    launch_place(PLACE_ID, roblox_dir=roblox_dir)
     pid = None
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
@@ -92,6 +95,7 @@ def run_once(script: Path, timeout: int, run_id: str) -> dict:
     log("submitted debUNC runner")
     player_log = None
     tail = LogTail()
+    printed = set()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not process_alive(pid):
@@ -102,10 +106,34 @@ def run_once(script: Path, timeout: int, run_id: str) -> dict:
                 log(f"player log: {player_log}")
         if player_log:
             output = tail.read(player_log)
+            lines = console_lines(output)
+            for index, line in enumerate(lines):
+                if index not in printed:
+                    safe_print(line)
+                    printed.add(index)
             report = parse(output)
-            if report["finished"]:
-                report.update({"status": "completed", "run_id": run_id, "place_id": PLACE_ID,
-                               "player_log": str(player_log)})
+            has_finished = any("finished in" in l.lower() or "finished the test in" in l.lower() for l in lines)
+            if report["finished"] or has_finished:
+                finished_in = next(
+                    (float(m.group(1)) for l in lines
+                     if (m := re.search(r"finished(?:\s+the\s+test)?\s+in\s+(\d+(?:\.\d+)?)", l, re.I))),
+                    None,
+                )
+                console_log_path = out_dir / f"{run_id}.log"
+                try:
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    console_log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                except Exception:
+                    pass
+                report.update({
+                    "status": "completed",
+                    "run_id": run_id,
+                    "place_id": PLACE_ID,
+                    "has_finished_marker": has_finished,
+                    "finished_in": finished_in,
+                    "player_log": str(player_log),
+                    "console_log": str(console_log_path),
+                })
                 return report
         time.sleep(1)
     raise RuntimeError(f"debUNC did not finish within {timeout}s")
@@ -116,22 +144,25 @@ def main() -> int:
     ap.add_argument("--runs", type=int, default=1)
     ap.add_argument("--timeout", type=int, default=300)
     ap.add_argument("--script", type=Path, default=SCRIPT)
+    ap.add_argument("--roblox-dir", type=Path, default=None,
+                    help="Directory containing RobloxPlayerBeta.exe (or set ROBLOX_DIR)")
+    ap.add_argument("--out-dir", type=Path, default=OUT_DIR)
     args = ap.parse_args()
     if not args.script.is_file():
         log(f"missing test script: {args.script} - commit it or pass --script")
         return 2
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    args.out_dir.mkdir(parents=True, exist_ok=True)
     results = []
     try:
         for index in range(1, args.runs + 1):
             run_id = datetime.datetime.now().strftime(f"auto-debunc-%Y%m%dT%H%M%SZ-r{index}")
             try:
-                report = run_once(args.script, args.timeout, run_id)
+                report = run_once(args.script, args.timeout, run_id, roblox_dir=args.roblox_dir, out_dir=args.out_dir)
                 log(f"RESULT: {json.dumps(report, ensure_ascii=False)}")
             except Exception as error:
                 report = {"status": "error", "run_id": run_id, "error": str(error)}
                 log(f"ERROR: {error}")
-            (OUT_DIR / f"{run_id}.json").write_text(
+            (args.out_dir / f"{run_id}.json").write_text(
                 json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             results.append(report)
     finally:
