@@ -3,6 +3,7 @@
 #include "client/env/libs/drawing/drawing.hpp"
 #include "client/env/libs/drawing/helpers/immediate.hpp"
 #include "core/diagnostics/log.hpp"
+#include "core/features/feature_gates.hpp"
 #include "core/scheduler/scheduler.hpp"
 #include "renderer/render_chain.hpp"
 #include "renderer/ui/ui.hpp"
@@ -515,6 +516,9 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_present(IDXGISwapChain* sw
     Drawing::RenderAll(ImGui::GetBackgroundDrawList());
     DrawingImmediate::RenderOverlay();
 
+    if (!FeatureGates::InternalUI())
+        show_ui = false;
+
     if (show_ui)
         ui::c_ui::draw();
 
@@ -581,7 +585,7 @@ LRESULT CALLBACK module::core::graphics::c_graphics::hk_wndproc(HWND hwnd, UINT 
 {
     if (msg == WM_KEYDOWN)
     {
-        if (wparam == VK_INSERT || wparam == VK_END || wparam == VK_F2)
+        if ((wparam == VK_INSERT || wparam == VK_END || wparam == VK_F2) && FeatureGates::InternalUI())
         {
             show_ui = !show_ui;
             if (show_ui)
