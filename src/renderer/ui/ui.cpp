@@ -3,8 +3,8 @@
 #include "core/diagnostics/log.hpp"
 #include "core/globals.hpp"
 #include "core/module_info.hpp"
-#include "core/updater/updater.hpp"
 #include "core/scheduler/scheduler.hpp"
+#include "core/updater/updater.hpp"
 #include "renderer/anti_afk.hpp"
 #include "renderer/graphics.hpp"
 
@@ -38,9 +38,9 @@ int module::core::graphics::ui::c_ui::active_tab = 0;
 int module::core::graphics::ui::c_ui::tab_counter = 0;
 int module::core::graphics::ui::c_ui::current_script = 0;
 
-static const char* script_labels[] = {"infinite_yield.lua", "unc_check.lua", "vuln_test.lua", "unnamed_esp.lua",
-                                      "myriad.lua",         "sunc.lua",      "cobalt.lua",    "dex.lua",
-                                      "executor_tester.lua"};
+static const char* script_labels[] = {"infinite_yield.lua", "unc_check.lua", "vuln_test.lua",
+                                      "unnamed_esp.lua",    "myriad.lua",    "sunc.lua",
+                                      "cobalt.lua",         "dex.lua",       "executor_tester.lua"};
 
 static const char* script_sources[] = {
     ("loadstring(game:HttpGet(\"https://raw.githubusercontent.com/EdgeIY/infiniteyield/master/source\"))()"),
@@ -57,7 +57,8 @@ static const char* script_sources[] = {
      "false} loadstring(game:HttpGet(\"https://script.sunc.su/\"))()"),
     ("loadstring(game:HttpGet(\"https://github.com/notpoiu/cobalt/releases/latest/download/Cobalt.luau\"))()"),
     ("loadstring(game:HttpGet(\"https://raw.githubusercontent.com/infyiff/backup/main/dex.lua\"))()"),
-    ("loadstring(game:HttpGet(\"https://raw.githubusercontent.com/GmilerlolYT/ExecutorTester/refs/heads/main/Hi\"))()")};
+    ("loadstring(game:HttpGet(\"https://raw.githubusercontent.com/GmilerlolYT/ExecutorTester/refs/heads/main/"
+     "Hi\"))()")};
 
 namespace
 {
@@ -962,8 +963,8 @@ void module::core::graphics::ui::c_ui::draw()
             const float brand_w = bold_font->CalcTextSizeA(brand_sz, FLT_MAX, 0.0f, ModuleInfo::BrandTitle).x;
             const float ver_sz = GetFontSize() * 0.85f;
             const float ver_x = origin.x + 20.0f * scale + brand_w;
-            dl->AddText(GetFont(), ver_sz, ImVec2(ver_x, origin.y + (topbar_h - ver_sz) * 0.5f),
-                        kTextSecondary, ModuleInfo::VersionLabel);
+            dl->AddText(GetFont(), ver_sz, ImVec2(ver_x, origin.y + (topbar_h - ver_sz) * 0.5f), kTextSecondary,
+                        ModuleInfo::VersionLabel);
 
             const std::string update_status = Updater::GetStatusMessage();
             if (!update_status.empty())

@@ -1483,7 +1483,10 @@ static void serialize_instance(lua_State* L, int instanceIdx, int depth, std::st
         lua_getfield(L, instanceIdx, "Anchored");
         if (!lua_isnil(L, -1))
         {
-            out.append(indent).append(varName).append(".Anchored = ").append(lua_toboolean(L, -1) ? "true\n" : "false\n");
+            out.append(indent)
+                .append(varName)
+                .append(".Anchored = ")
+                .append(lua_toboolean(L, -1) ? "true\n" : "false\n");
         }
         lua_pop(L, 1);
     }

@@ -501,7 +501,8 @@ static void ThrowFormattedDispatcherError(lua_State* L)
             std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
             isHookedTarget = HookRecords.contains(cur);
         }
-        const bool isNewCC = cur && cur->isC && !isHookedTarget && cur->c.f != HookCDispatcher && WrappedClosures.contains(cur);
+        const bool isNewCC =
+            cur && cur->isC && !isHookedTarget && cur->c.f != HookCDispatcher && WrappedClosures.contains(cur);
         if (isNewCC)
         {
             lua_pushlstring(L, stripped, strippedLen);
@@ -564,8 +565,14 @@ static thread_local int t_inBuiltinPcall = 0;
 
 struct BuiltinPcallDepthGuard
 {
-    BuiltinPcallDepthGuard() { ++t_inBuiltinPcall; }
-    ~BuiltinPcallDepthGuard() { --t_inBuiltinPcall; }
+    BuiltinPcallDepthGuard()
+    {
+        ++t_inBuiltinPcall;
+    }
+    ~BuiltinPcallDepthGuard()
+    {
+        --t_inBuiltinPcall;
+    }
 };
 
 static inline int call_referenced_function(lua_State* L, int ref, bool allowBuiltinPcall = true)
@@ -1790,7 +1797,8 @@ static int debug_info_wrapper(lua_State* L)
 
             if (mapped < 0)
             {
-                if (requested >= 2 && Oth::TryGetFakeFrame(L1, requested, fakeFrameName, fakeFrameLine, &fakeFrameFuncRef) &&
+                if (requested >= 2 &&
+                    Oth::TryGetFakeFrame(L1, requested, fakeFrameName, fakeFrameLine, &fakeFrameFuncRef) &&
                     fakeFrameFuncRef != LUA_NOREF)
                 {
                     hasFakeFrame = true;

@@ -2077,9 +2077,8 @@ int replicatesignal(lua_State* luaState)
     const uintptr_t signature =
         *reinterpret_cast<uintptr_t*>(descriptor + ClientOffsets::RemoteEvent::SignatureFromDescriptor);
     uintptr_t signatureEnd = 0;
-    signal_safe_read(
-        reinterpret_cast<void*>(descriptor + ClientOffsets::RemoteEvent::SignatureFromDescriptor + 0x8),
-        &signatureEnd, sizeof(signatureEnd));
+    signal_safe_read(reinterpret_cast<void*>(descriptor + ClientOffsets::RemoteEvent::SignatureFromDescriptor + 0x8),
+                     &signatureEnd, sizeof(signatureEnd));
 
     std::vector<Roadblocks::RobloxType*> parameterTypes;
 

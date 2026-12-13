@@ -762,98 +762,99 @@ __forceinline int getscripts(lua_State* L)
     const int resultIndex = lua_gettop(L);
     const auto ullOldThreshold = L->global->GCthreshold;
     L->global->GCthreshold = SIZE_MAX;
-    luaM_visitgco(
-        L, &Context,
-        [](void* ctx, lua_Page* page, GCObject* gco) -> bool
-        {
-            auto gCtx = static_cast<instancecontext*>(ctx);
-            if (isdead(gCtx->L->global, gco))
-                return false;
-            if (gco->gch.tt == LUA_TUSERDATA)
-            {
-                TValue* top = gCtx->L->top;
-                top->value.p = reinterpret_cast<void*>(gco);
-                top->tt = LUA_TUSERDATA;
-                gCtx->L->top++;
-                if (!strcmp(luaL_typename(gCtx->L, -1), ("Instance")))
-                {
-                    const uintptr_t instAddr = lua_objlen(gCtx->L, -1) >= sizeof(uintptr_t)
-                                                   ? *reinterpret_cast<const uintptr_t*>(lua_touserdata(gCtx->L, -1))
-                                                   : 0;
-                    char classBuf[64];
-                    const char* cls = nullptr;
-                    bool poppedCls = false;
-                    if (ReadInstanceClassName(instAddr, classBuf, sizeof(classBuf)))
-                    {
-                        cls = classBuf;
-                        poppedCls = true;
-                    }
-                    else
-                    {
-                        lua_getfield(gCtx->L, -1, ("ClassName"));
-                        cls = lua_isstring(gCtx->L, -1) ? lua_tolstring(gCtx->L, -1, 0) : nullptr;
-                    }
+    luaM_visitgco(L, &Context,
+                  [](void* ctx, lua_Page* page, GCObject* gco) -> bool
+                  {
+                      auto gCtx = static_cast<instancecontext*>(ctx);
+                      if (isdead(gCtx->L->global, gco))
+                          return false;
+                      if (gco->gch.tt == LUA_TUSERDATA)
+                      {
+                          TValue* top = gCtx->L->top;
+                          top->value.p = reinterpret_cast<void*>(gco);
+                          top->tt = LUA_TUSERDATA;
+                          gCtx->L->top++;
+                          if (!strcmp(luaL_typename(gCtx->L, -1), ("Instance")))
+                          {
+                              const uintptr_t instAddr =
+                                  lua_objlen(gCtx->L, -1) >= sizeof(uintptr_t)
+                                      ? *reinterpret_cast<const uintptr_t*>(lua_touserdata(gCtx->L, -1))
+                                      : 0;
+                              char classBuf[64];
+                              const char* cls = nullptr;
+                              bool poppedCls = false;
+                              if (ReadInstanceClassName(instAddr, classBuf, sizeof(classBuf)))
+                              {
+                                  cls = classBuf;
+                                  poppedCls = true;
+                              }
+                              else
+                              {
+                                  lua_getfield(gCtx->L, -1, ("ClassName"));
+                                  cls = lua_isstring(gCtx->L, -1) ? lua_tolstring(gCtx->L, -1, 0) : nullptr;
+                              }
 
-                    if (cls && (!strcmp(cls, ("LocalScript")) || !strcmp(cls, ("ModuleScript")) ||
-                                !strcmp(cls, ("CoreScript"))))
-                    {
-                        if (!poppedCls)
-                            lua_pop(gCtx->L, 1);
-                        if (gCtx->includeCore || !ScriptUnderCorePtr(instAddr, gCtx->anchors))
-                        {
-                            gCtx->n++;
-                            lua_rawseti(gCtx->L, -2, gCtx->n);
-                        }
-                        else
-                        {
-                            lua_pop(gCtx->L, 1);
-                        }
-                    }
-                    else if (cls && !strcmp(cls, ("Script")))
-                    {
-                        if (!poppedCls)
-                            lua_pop(gCtx->L, 1);
-                        lua_getfield(gCtx->L, -1, ("RunContext"));
-                        if (lua_isuserdata(gCtx->L, -1) || lua_isstring(gCtx->L, -1))
-                        {
-                            lua_getfield(gCtx->L, -1, ("Name"));
-                            const char* runContext = lua_isstring(gCtx->L, -1) ? lua_tostring(gCtx->L, -1) : nullptr;
-                            lua_pop(gCtx->L, 1);
-                            if (runContext && !strcmp(runContext, ("Client")))
-                            {
-                                lua_pop(gCtx->L, 1);
-                                if (gCtx->includeCore || !ScriptUnderCorePtr(instAddr, gCtx->anchors))
-                                {
-                                    gCtx->n++;
-                                    lua_rawseti(gCtx->L, -2, gCtx->n);
-                                }
-                                else
-                                {
-                                    lua_pop(gCtx->L, 1);
-                                }
-                            }
-                            else
-                            {
-                                lua_pop(gCtx->L, 2);
-                            }
-                        }
-                        else
-                        {
-                            lua_pop(gCtx->L, 2);
-                        }
-                    }
-                    else
-                    {
-                        lua_pop(gCtx->L, poppedCls ? 1 : 2);
-                    }
-                }
-                else
-                {
-                    lua_pop(gCtx->L, 1);
-                }
-            }
-            return true;
-        });
+                              if (cls && (!strcmp(cls, ("LocalScript")) || !strcmp(cls, ("ModuleScript")) ||
+                                          !strcmp(cls, ("CoreScript"))))
+                              {
+                                  if (!poppedCls)
+                                      lua_pop(gCtx->L, 1);
+                                  if (gCtx->includeCore || !ScriptUnderCorePtr(instAddr, gCtx->anchors))
+                                  {
+                                      gCtx->n++;
+                                      lua_rawseti(gCtx->L, -2, gCtx->n);
+                                  }
+                                  else
+                                  {
+                                      lua_pop(gCtx->L, 1);
+                                  }
+                              }
+                              else if (cls && !strcmp(cls, ("Script")))
+                              {
+                                  if (!poppedCls)
+                                      lua_pop(gCtx->L, 1);
+                                  lua_getfield(gCtx->L, -1, ("RunContext"));
+                                  if (lua_isuserdata(gCtx->L, -1) || lua_isstring(gCtx->L, -1))
+                                  {
+                                      lua_getfield(gCtx->L, -1, ("Name"));
+                                      const char* runContext =
+                                          lua_isstring(gCtx->L, -1) ? lua_tostring(gCtx->L, -1) : nullptr;
+                                      lua_pop(gCtx->L, 1);
+                                      if (runContext && !strcmp(runContext, ("Client")))
+                                      {
+                                          lua_pop(gCtx->L, 1);
+                                          if (gCtx->includeCore || !ScriptUnderCorePtr(instAddr, gCtx->anchors))
+                                          {
+                                              gCtx->n++;
+                                              lua_rawseti(gCtx->L, -2, gCtx->n);
+                                          }
+                                          else
+                                          {
+                                              lua_pop(gCtx->L, 1);
+                                          }
+                                      }
+                                      else
+                                      {
+                                          lua_pop(gCtx->L, 2);
+                                      }
+                                  }
+                                  else
+                                  {
+                                      lua_pop(gCtx->L, 2);
+                                  }
+                              }
+                              else
+                              {
+                                  lua_pop(gCtx->L, poppedCls ? 1 : 2);
+                              }
+                          }
+                          else
+                          {
+                              lua_pop(gCtx->L, 1);
+                          }
+                      }
+                      return true;
+                  });
     L->global->GCthreshold = ullOldThreshold;
     if (Context.includeCore)
         AppendCoreScripts(L, resultIndex, Context.n);
@@ -937,9 +938,8 @@ void PushGCObjects(lua_State* L, bool includeTables)
                       // caller explicitly asks for the full collection.
                       const auto gcObjectType = gcObj->gch.tt;
                       if (gcObjectType == LUA_TFUNCTION ||
-                          (context->includeTables &&
-                           (gcObjectType == LUA_TTABLE || gcObjectType == LUA_TUSERDATA ||
-                            gcObjectType == LUA_TTHREAD || gcObjectType == LUA_TBUFFER)))
+                          (context->includeTables && (gcObjectType == LUA_TTABLE || gcObjectType == LUA_TUSERDATA ||
+                                                      gcObjectType == LUA_TTHREAD || gcObjectType == LUA_TBUFFER)))
                       {
                           lua_rawcheckstack(luaThread, 2);
                           luaThread->top->value.gc = gcObj;

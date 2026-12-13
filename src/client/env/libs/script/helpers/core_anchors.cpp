@@ -4,6 +4,7 @@
 #include "core/roblox/offsets/update.hpp"
 
 #include <Windows.h>
+
 #include <lualib.h>
 
 namespace Script

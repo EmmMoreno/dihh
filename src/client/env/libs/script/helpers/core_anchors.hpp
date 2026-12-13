@@ -1,7 +1,8 @@
 #pragma once
 
-#include <cstdint>
 #include <lua.h>
+
+#include <cstdint>
 
 namespace Script
 {

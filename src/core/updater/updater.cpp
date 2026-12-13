@@ -4,6 +4,7 @@
 #include "core/module_info.hpp"
 
 #include <Windows.h>
+
 #include <bcrypt.h>
 #include <cpr/cpr.h>
 #include <nlohmann/json.hpp>
@@ -306,8 +307,8 @@ void RunUpdateCheck()
     std::unordered_map<std::string, std::string> sums;
     if (!sumsUrl.empty())
     {
-        const cpr::Response sumsRes = cpr::Get(
-            cpr::Url{sumsUrl}, cpr::Header{{"User-Agent", ModuleInfo::UpdaterUserAgent}}, cpr::Timeout{10000});
+        const cpr::Response sumsRes =
+            cpr::Get(cpr::Url{sumsUrl}, cpr::Header{{"User-Agent", ModuleInfo::UpdaterUserAgent}}, cpr::Timeout{10000});
         if (sumsRes.status_code == 200)
             sums = ParseSha256Sums(sumsRes.text);
     }

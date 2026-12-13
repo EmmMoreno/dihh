@@ -440,13 +440,13 @@ bool resolve_property(lua_State* L, std::uintptr_t& out_instance, std::uintptr_t
                 // hard freeze). Only call it when the map looks sane.
                 uint32_t mapMask = 0, mapShift = 0;
                 uintptr_t mapIndices = 0, mapTable = 0;
-                const bool mapSane =
-                    read_value(classDescriptor + BucketMaskOffset, mapMask) && mapMask != 0xFFFFFFFFu &&
-                    mapMask < 0x4000 && read_value(classDescriptor + PropertyMapOffset + 0xC, mapShift) &&
-                    mapShift <= 16 && read_value(classDescriptor + BucketIndicesOffset, mapIndices) && mapIndices &&
-                    can_read(mapIndices, sizeof(uint32_t)) &&
-                    read_value(classDescriptor + PropertyTableOffset, mapTable) && mapTable &&
-                    can_read(mapTable, PropertyEntrySize);
+                const bool mapSane = read_value(classDescriptor + BucketMaskOffset, mapMask) &&
+                                     mapMask != 0xFFFFFFFFu && mapMask < 0x4000 &&
+                                     read_value(classDescriptor + PropertyMapOffset + 0xC, mapShift) &&
+                                     mapShift <= 16 && read_value(classDescriptor + BucketIndicesOffset, mapIndices) &&
+                                     mapIndices && can_read(mapIndices, sizeof(uint32_t)) &&
+                                     read_value(classDescriptor + PropertyTableOffset, mapTable) && mapTable &&
+                                     can_read(mapTable, PropertyEntrySize);
 
                 if (mapSane)
                 {

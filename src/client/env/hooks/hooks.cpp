@@ -621,8 +621,8 @@ static void FilterPreloadAsyncList(lua_State* L, int listIdx)
 
 static int PreloadAsync_Hook(lua_State* L)
 {
-    if (!is_executor_state(L) && Shared::HiddenGuiPtr.load(std::memory_order_acquire) != 0 &&
-        lua_gettop(L) >= 2 && lua_istable(L, 2))
+    if (!is_executor_state(L) && Shared::HiddenGuiPtr.load(std::memory_order_acquire) != 0 && lua_gettop(L) >= 2 &&
+        lua_istable(L, 2))
     {
         FilterPreloadAsyncList(L, 2);
     }

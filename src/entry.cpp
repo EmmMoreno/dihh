@@ -15,7 +15,8 @@
 #include <filesystem>
 #include <thread>
 
-bool patch(void* address, const void* bytes, size_t length) {
+bool patch(void* address, const void* bytes, size_t length)
+{
     DWORD old = 0;
 
     if (!VirtualProtect(address, length, PAGE_WRITECOPY, &old))
@@ -29,9 +30,10 @@ bool patch(void* address, const void* bytes, size_t length) {
     return true;
 }
 
-void LuauLoadDtc() {
+void LuauLoadDtc()
+{
     HMODULE rbx = GetModuleHandleA("RobloxPlayerBeta.exe");
-    const uint8_t hi[] = { 0xeb }; // jmp
+    const uint8_t hi[] = {0xeb}; // jmp
     patch((unsigned char*)rbx + 0x24683b0, hi, sizeof(hi));
 }
 
@@ -85,22 +87,21 @@ void MainThread(HMODULE hModule)
     // std::thread(raknetwatcher).detach();
 }
 
-
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID)
 {
     LuauLoadDtc();
     switch (reason)
     {
-        case DLL_PROCESS_ATTACH:
-            DisableThreadLibraryCalls(hModule);
-            std::thread(MainThread, hModule).detach();
-            #ifdef _DEBUG
-                CrashHandler::Initialize();
-            #endif
+    case DLL_PROCESS_ATTACH:
+        DisableThreadLibraryCalls(hModule);
+        std::thread(MainThread, hModule).detach();
+#ifdef _DEBUG
+        CrashHandler::Initialize();
+#endif
         break;
-        
-        case DLL_PROCESS_DETACH:
-   
+
+    case DLL_PROCESS_DETACH:
+
         break;
     }
     return TRUE;

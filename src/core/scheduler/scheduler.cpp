@@ -19,7 +19,6 @@
 #include "renderer/ui/ui.hpp"
 #include "utils/utils.hpp"
 
-#include <TlHelp32.h>
 #include <Windows.h>
 
 #include <TlHelp32.h>
@@ -443,8 +442,7 @@ static bool TryDumpLuaStateStack(uintptr_t cand, char* out, size_t outSize)
             return false;
 
         size_t pos = 0;
-        pos += static_cast<size_t>(
-            snprintf(out + pos, outSize - pos, "L=%p depth=%td [", L, L->ci - L->base_ci));
+        pos += static_cast<size_t>(snprintf(out + pos, outSize - pos, "L=%p depth=%td [", L, L->ci - L->base_ci));
         int frames = 0;
         for (CallInfo* ci = L->ci; ci >= L->base_ci && frames < 12 && pos + 64 < outSize; --ci, ++frames)
         {
@@ -462,8 +460,7 @@ static bool TryDumpLuaStateStack(uintptr_t cand, char* out, size_t outSize)
                 const char* dn = (dnTs && CheckMemory(reinterpret_cast<uintptr_t>(dnTs))) ? getstr(dnTs) : "?";
                 char fdesc[64]{};
                 DescribeAddress(reinterpret_cast<uintptr_t>(static_cast<lua_CFunction>(cl->c.f)), fdesc, sizeof(fdesc));
-                pos += static_cast<size_t>(
-                    snprintf(out + pos, outSize - pos, "C:%s(%s) <- ", dn, fdesc));
+                pos += static_cast<size_t>(snprintf(out + pos, outSize - pos, "C:%s(%s) <- ", dn, fdesc));
             }
             else
             {
@@ -797,13 +794,12 @@ static void DispatchTeleportQueue()
     }
 
     LOGF("TaskScheduler", "Arming %zu queued teleport script(s) for post-load dispatch", pendingTeleportScripts.size());
-    task_scheduler::RequestExecution(
-        XORSTR("if not game:IsLoaded() then game.Loaded:Wait() end\n"
-               "local p = game:GetService('Players')\n"
-               "local t0 = os.clock()\n"
-               "while not p.LocalPlayer and (os.clock() - t0) < 10 do task.wait() end\n"
-               "task.wait(0.25)\n"
-               "if __orion_dispatch_tp then __orion_dispatch_tp() end"));
+    task_scheduler::RequestExecution(XORSTR("if not game:IsLoaded() then game.Loaded:Wait() end\n"
+                                            "local p = game:GetService('Players')\n"
+                                            "local t0 = os.clock()\n"
+                                            "while not p.LocalPlayer and (os.clock() - t0) < 10 do task.wait() end\n"
+                                            "task.wait(0.25)\n"
+                                            "if __orion_dispatch_tp then __orion_dispatch_tp() end"));
 }
 
 static bool InitializeGameImpl()

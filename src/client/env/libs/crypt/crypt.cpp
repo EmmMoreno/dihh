@@ -691,9 +691,9 @@ inline bool aes_crypt_bcrypt(AesMode mode, std::string& data, const std::string&
         return false;
     }
 
-    if (!BCRYPT_SUCCESS(BCryptGenerateSymmetricKey(
-            hAlg, &hKey, nullptr, 0, reinterpret_cast<PUCHAR>(const_cast<char*>(key.data())),
-            static_cast<ULONG>(key.size()), 0)))
+    if (!BCRYPT_SUCCESS(BCryptGenerateSymmetricKey(hAlg, &hKey, nullptr, 0,
+                                                   reinterpret_cast<PUCHAR>(const_cast<char*>(key.data())),
+                                                   static_cast<ULONG>(key.size()), 0)))
     {
         cleanup();
         return false;
@@ -757,10 +757,10 @@ inline bool aes_crypt_bcrypt(AesMode mode, std::string& data, const std::string&
         {
             std::vector<uint8_t> out(data.size());
             ULONG cbResult = 0;
-            NTSTATUS st = BCryptEncrypt(hKey, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
-                                        static_cast<ULONG>(data.size()), &authInfo, nullptr, 0,
-                                        out.empty() ? nullptr : out.data(), static_cast<ULONG>(out.size()), &cbResult,
-                                        0);
+            NTSTATUS st =
+                BCryptEncrypt(hKey, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
+                              static_cast<ULONG>(data.size()), &authInfo, nullptr, 0,
+                              out.empty() ? nullptr : out.data(), static_cast<ULONG>(out.size()), &cbResult, 0);
             ok = BCRYPT_SUCCESS(st);
             if (ok)
             {
@@ -783,10 +783,9 @@ inline bool aes_crypt_bcrypt(AesMode mode, std::string& data, const std::string&
             memcpy(tag, data.data() + ctLen, sizeof(tag));
             std::vector<uint8_t> out(ctLen);
             ULONG cbResult = 0;
-            NTSTATUS st = BCryptDecrypt(hKey, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())),
-                                        static_cast<ULONG>(ctLen), &authInfo, nullptr, 0,
-                                        out.empty() ? nullptr : out.data(), static_cast<ULONG>(out.size()), &cbResult,
-                                        0);
+            NTSTATUS st = BCryptDecrypt(
+                hKey, reinterpret_cast<PUCHAR>(const_cast<char*>(data.data())), static_cast<ULONG>(ctLen), &authInfo,
+                nullptr, 0, out.empty() ? nullptr : out.data(), static_cast<ULONG>(out.size()), &cbResult, 0);
             ok = BCRYPT_SUCCESS(st);
             if (ok)
                 data.assign(reinterpret_cast<const char*>(out.data()), cbResult);

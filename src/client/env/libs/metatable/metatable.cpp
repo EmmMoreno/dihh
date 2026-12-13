@@ -207,9 +207,7 @@ static int NamecallWrapperCall(lua_State* L)
         StkId func;
     } ctx{L->base};
     auto run = [](lua_State* L1, void* ud)
-    {
-        luaD_callint(L1, static_cast<CallCtx*>(ud)->func, LUA_MULTRET, lua_isyieldable(L1) != 0);
-    };
+    { luaD_callint(L1, static_cast<CallCtx*>(ud)->func, LUA_MULTRET, lua_isyieldable(L1) != 0); };
     const int status = luaD_pcall(L, run, &ctx, savestack(L, ctx.func), 0);
     if (status == 0 && isyielded(L))
         return C_CALL_YIELD;

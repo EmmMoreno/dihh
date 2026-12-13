@@ -8,7 +8,6 @@
 #include "renderer/ui/ui.hpp"
 
 #include <imgui/addons/imgui_notify.h>
-
 #include <wincodec.h>
 
 #pragma comment(lib, "windowscodecs.lib")
@@ -113,8 +112,7 @@ void* upload_drawing_image(const void* data, size_t size, int* out_w, int* out_h
 
         UINT width = 0;
         UINT height = 0;
-        if (FAILED(converter->GetSize(&width, &height)) || width == 0 || height == 0 || width > 16384 ||
-            height > 16384)
+        if (FAILED(converter->GetSize(&width, &height)) || width == 0 || height == 0 || width > 16384 || height > 16384)
             break;
 
         const UINT stride = width * 4;
@@ -328,7 +326,8 @@ bool module::core::graphics::c_graphics::initialize_imgui()
         mono_cfg.OversampleH = 3;
         mono_cfg.OversampleV = 2;
         mono_cfg.PixelSnapH = true;
-        mono_font = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\consola.ttf", 14.5f * dpi_scale, &mono_cfg, ui_ranges);
+        mono_font =
+            io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\consola.ttf", 14.5f * dpi_scale, &mono_cfg, ui_ranges);
     }
 
     ImFont* bold_font = nullptr;
@@ -339,7 +338,8 @@ bool module::core::graphics::c_graphics::initialize_imgui()
         bold_cfg.OversampleV = 2;
         bold_cfg.PixelSnapH = true;
         bold_cfg.RasterizerMultiply = 1.15f;
-        bold_font = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeuib.ttf", 16.0f * dpi_scale, &bold_cfg, ui_ranges);
+        bold_font =
+            io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeuib.ttf", 16.0f * dpi_scale, &bold_cfg, ui_ranges);
     }
 
     // Appended last so the indices used by the rest of the UI remain stable.
