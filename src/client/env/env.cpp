@@ -1211,6 +1211,9 @@ do
         if type(a) == "table" and a.msg then return false, nil, a.msg, a.pos end
         return false, nil, tostring(a), 1
     end
+)LUA";
+    // Split: a single raw literal above 16 KB trips MSVC C2026 on some toolchains.
+    jsonScript += R"LUA(
 
     local function encodeOpts(o, forcePretty)
         local r = { pretty = false, indent = "  ", sortKeys = false, emptyTableAsArray = false, errorOnUnsupported = false, invalidNull = false, maxDepth = 512 }
