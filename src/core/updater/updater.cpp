@@ -1,6 +1,7 @@
 #include "core/updater/updater.hpp"
 
 #include "core/diagnostics/log.hpp"
+#include "core/features/feature_gates.hpp"
 #include "core/module_info.hpp"
 
 #include <Windows.h>
@@ -28,8 +29,23 @@ namespace Updater
 namespace
 {
 std::atomic<bool> g_Started{false};
+std::atomic<bool> g_Updating{false};
 std::mutex g_StatusMutex;
 std::string g_StatusMessage;
+
+struct PendingUpdate
+{
+    bool available = false;
+    std::string tagName;
+    std::string dllUrl;
+    std::string decompilerUrl;
+    std::string expectedDllSha;
+    std::string expectedDecSha;
+    std::filesystem::path dllPath;
+};
+
+std::mutex g_PendingMutex;
+PendingUpdate g_Pending;
 
 void SetStatusMessage(std::string msg)
 {
@@ -99,6 +115,12 @@ bool IsNewerVersion(const Semver& remote, const Semver& local)
     if (remote.minor != local.minor)
         return remote.minor > local.minor;
     return remote.patch > local.patch;
+}
+
+bool IsSameVersion(const Semver& remote, const Semver& local)
+{
+    return remote.valid && local.valid && remote.major == local.major && remote.minor == local.minor &&
+           remote.patch == local.patch;
 }
 
 std::string Sha256Hex(const void* data, size_t size)
@@ -237,6 +259,48 @@ bool DownloadAndSwap(const std::filesystem::path& targetPath, const std::string&
     return true;
 }
 
+bool ApplyPendingUpdate()
+{
+    PendingUpdate pending;
+    {
+        std::lock_guard<std::mutex> lock(g_PendingMutex);
+        if (!g_Pending.available)
+            return false;
+        pending = g_Pending;
+    }
+
+    if (g_Updating.exchange(true))
+        return false;
+
+    SetStatusMessage("Updating " + pending.tagName + "...");
+
+    bool ok = DownloadAndSwap(pending.dllPath, pending.dllUrl, pending.expectedDllSha);
+    if (ok && !pending.decompilerUrl.empty())
+    {
+        const std::filesystem::path decPath = pending.dllPath.parent_path() / ModuleInfo::DecompilerFileNameW;
+        const std::string currentDecSha = FileSha256Hex(decPath);
+        if (pending.expectedDecSha.empty() || currentDecSha != pending.expectedDecSha)
+            DownloadAndSwap(decPath, pending.decompilerUrl, pending.expectedDecSha);
+    }
+
+    if (ok)
+    {
+        {
+            std::lock_guard<std::mutex> lock(g_PendingMutex);
+            g_Pending.available = false;
+        }
+        LOGF("Updater", "Updated Orion to %s; restart Roblox to apply", pending.tagName.c_str());
+        SetStatusMessage("Update " + pending.tagName + " ready (restart)");
+    }
+    else
+    {
+        SetStatusMessage("Update " + pending.tagName + " failed");
+    }
+
+    g_Updating.store(false);
+    return ok;
+}
+
 void RunUpdateCheck()
 {
     const std::filesystem::path dllPath = CurrentModulePath();
@@ -274,7 +338,9 @@ void RunUpdateCheck()
 
     const std::string tagName = release.value("tag_name", "");
     const Semver remoteVer = ParseSemver(tagName);
-    if (!IsNewerVersion(remoteVer, localVer))
+    const bool newerVersion = IsNewerVersion(remoteVer, localVer);
+    const bool sameVersion = IsSameVersion(remoteVer, localVer);
+    if (!newerVersion && !sameVersion)
     {
         LOGF("Updater", "Up to date (local=%s latest=%s)", ModuleInfo::Version, tagName.c_str());
         return;
@@ -315,21 +381,42 @@ void RunUpdateCheck()
 
     const std::string expectedDllSha =
         sums.count(ModuleInfo::ModuleAssetName) ? sums[ModuleInfo::ModuleAssetName] : std::string{};
-    if (!DownloadAndSwap(dllPath, dllUrl, expectedDllSha))
-        return;
+    const std::string expectedDecSha =
+        sums.count(ModuleInfo::DecompilerAssetName) ? sums[ModuleInfo::DecompilerAssetName] : std::string{};
 
-    if (!decompilerUrl.empty())
+    if (sameVersion)
     {
-        const std::filesystem::path decPath = dir / ModuleInfo::DecompilerFileNameW;
-        const std::string expectedDecSha =
-            sums.count(ModuleInfo::DecompilerAssetName) ? sums[ModuleInfo::DecompilerAssetName] : std::string{};
-        const std::string currentDecSha = FileSha256Hex(decPath);
-        if (expectedDecSha.empty() || currentDecSha != expectedDecSha)
-            DownloadAndSwap(decPath, decompilerUrl, expectedDecSha);
+        const std::string currentDllSha = FileSha256Hex(dllPath);
+        if (expectedDllSha.empty() || currentDllSha.empty() || currentDllSha == expectedDllSha)
+        {
+            LOGF("Updater", "Up to date (local=%s latest=%s sha=%s)", ModuleInfo::Version, tagName.c_str(),
+                 currentDllSha.c_str());
+            return;
+        }
+        LOGF("Updater", "Newer build detected for %s (local_sha=%s remote_sha=%s)", tagName.c_str(),
+             currentDllSha.c_str(), expectedDllSha.c_str());
     }
 
-    LOGF("Updater", "Updated Orion to %s; restart Roblox to apply", tagName.c_str());
-    SetStatusMessage("Update " + tagName + " ready (restart)");
+    {
+        std::lock_guard<std::mutex> lock(g_PendingMutex);
+        g_Pending.available = true;
+        g_Pending.tagName = tagName;
+        g_Pending.dllUrl = dllUrl;
+        g_Pending.decompilerUrl = decompilerUrl;
+        g_Pending.expectedDllSha = expectedDllSha;
+        g_Pending.expectedDecSha = expectedDecSha;
+        g_Pending.dllPath = dllPath;
+    }
+
+    if (FeatureGates::AutoUpdateEnabled())
+    {
+        ApplyPendingUpdate();
+    }
+    else
+    {
+        LOGF("Updater", "Update %s available (auto-update disabled)", tagName.c_str());
+        SetStatusMessage("Update " + tagName + " available");
+    }
 }
 } // namespace
 
@@ -357,5 +444,54 @@ std::string GetStatusMessage()
 {
     std::lock_guard<std::mutex> lock(g_StatusMutex);
     return g_StatusMessage;
+}
+
+bool IsUpdateAvailable()
+{
+    std::lock_guard<std::mutex> lock(g_PendingMutex);
+    return g_Pending.available;
+}
+
+bool IsUpdating()
+{
+    return g_Updating.load();
+}
+
+std::string GetAvailableVersion()
+{
+    std::lock_guard<std::mutex> lock(g_PendingMutex);
+    return g_Pending.available ? g_Pending.tagName : std::string{};
+}
+
+void TriggerUpdate(bool applyIfFound)
+{
+    if (g_Updating.load())
+        return;
+
+    std::thread(
+        [applyIfFound]()
+        {
+            try
+            {
+                if (IsUpdateAvailable())
+                {
+                    if (applyIfFound)
+                        ApplyPendingUpdate();
+                    return;
+                }
+                SetStatusMessage("Checking for updates...");
+                RunUpdateCheck();
+                if (!IsUpdateAvailable() && GetStatusMessage() == "Checking for updates...")
+                    SetStatusMessage("Up to date");
+                else if (applyIfFound && IsUpdateAvailable())
+                    ApplyPendingUpdate();
+            }
+            catch (...)
+            {
+                LOGF("Updater", "Unhandled exception during manual update");
+                g_Updating.store(false);
+            }
+        })
+        .detach();
 }
 } // namespace Updater

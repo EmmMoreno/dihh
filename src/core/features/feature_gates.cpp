@@ -47,6 +47,24 @@ struct PolledMarker
     std::atomic<ULONGLONG> lastPollTick{0};
 };
 
+PolledMarker& LogsMarker()
+{
+    static PolledMarker marker;
+    return marker;
+}
+
+PolledMarker& InternalUIMarker()
+{
+    static PolledMarker marker;
+    return marker;
+}
+
+PolledMarker& AutoUpdateMarker()
+{
+    static PolledMarker marker;
+    return marker;
+}
+
 bool PollMarker(PolledMarker& marker, const wchar_t* name)
 {
     const ULONGLONG now = GetTickCount64();
@@ -54,6 +72,12 @@ bool PollMarker(PolledMarker& marker, const wchar_t* name)
     if (now - last >= 500 && marker.lastPollTick.compare_exchange_strong(last, now, std::memory_order_acq_rel))
         marker.present.store(MarkerPresent(name), std::memory_order_release);
     return marker.present.load(std::memory_order_acquire);
+}
+
+void UpdatePolledMarker(PolledMarker& marker, bool present)
+{
+    marker.present.store(present, std::memory_order_release);
+    marker.lastPollTick.store(GetTickCount64(), std::memory_order_release);
 }
 
 void SetMarkerPresent(const wchar_t* name, bool present)
@@ -92,14 +116,17 @@ bool RaknetEnabled()
 
 bool Logs()
 {
-    static PolledMarker marker;
-    return PollMarker(marker, L"logs.on");
+    return PollMarker(LogsMarker(), L"logs.on");
 }
 
 bool InternalUI()
 {
-    static PolledMarker marker;
-    return PollMarker(marker, L"internal-ui.on");
+    return !PollMarker(InternalUIMarker(), L"internal-ui.off");
+}
+
+bool AutoUpdateEnabled()
+{
+    return PollMarker(AutoUpdateMarker(), L"auto-update.on");
 }
 
 void SetOthEnabled(bool enabled)
@@ -110,5 +137,23 @@ void SetOthEnabled(bool enabled)
 void SetRaknetEnabled(bool enabled)
 {
     SetMarkerPresent(L"raknet.off", !enabled);
+}
+
+void SetLogsEnabled(bool enabled)
+{
+    SetMarkerPresent(L"logs.on", enabled);
+    UpdatePolledMarker(LogsMarker(), enabled);
+}
+
+void SetInternalUIEnabled(bool enabled)
+{
+    SetMarkerPresent(L"internal-ui.off", !enabled);
+    UpdatePolledMarker(InternalUIMarker(), !enabled);
+}
+
+void SetAutoUpdateEnabled(bool enabled)
+{
+    SetMarkerPresent(L"auto-update.on", enabled);
+    UpdatePolledMarker(AutoUpdateMarker(), enabled);
 }
 } // namespace FeatureGates

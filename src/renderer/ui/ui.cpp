@@ -1268,6 +1268,24 @@ void module::core::graphics::ui::c_ui::draw()
                     Separator();
                     Spacing();
 
+                    bool internal_ui = FeatureGates::InternalUI();
+                    Text("Internal UI");
+                    SameLine(content_w - 24.0f * scale);
+                    if (Checkbox("##internal_ui", &internal_ui))
+                        FeatureGates::SetInternalUIEnabled(internal_ui);
+                    TextDisabled("Show overlay UI (creates internal-ui.off when disabled)");
+                    Separator();
+                    Spacing();
+
+                    bool logs_enabled = FeatureGates::Logs();
+                    Text("Diagnostic logs");
+                    SameLine(content_w - 24.0f * scale);
+                    if (Checkbox("##logs_enabled", &logs_enabled))
+                        FeatureGates::SetLogsEnabled(logs_enabled);
+                    TextDisabled("Write diagnostic logs to disk");
+                    Separator();
+                    Spacing();
+
                     bool oth_enabled = FeatureGates::OthEnabled();
                     Text("OTH library");
                     SameLine(content_w - 24.0f * scale);
@@ -1283,6 +1301,44 @@ void module::core::graphics::ui::c_ui::draw()
                     if (Checkbox("##raknet_enabled", &raknet_enabled))
                         FeatureGates::SetRaknetEnabled(raknet_enabled);
                     TextDisabled("Applies next inject / teleport; packet hooks stay off when disabled");
+                    Separator();
+                    Spacing();
+
+                    bool auto_update = FeatureGates::AutoUpdateEnabled();
+                    Text("Auto-update");
+                    SameLine(content_w - 24.0f * scale);
+                    if (Checkbox("##auto_update", &auto_update))
+                    {
+                        FeatureGates::SetAutoUpdateEnabled(auto_update);
+                        if (auto_update && Updater::IsUpdateAvailable() && !Updater::IsUpdating())
+                            Updater::TriggerUpdate();
+                    }
+                    TextDisabled("Automatically download new builds on startup");
+                    Separator();
+                    Spacing();
+
+                    const bool update_avail = Updater::IsUpdateAvailable();
+                    const bool updating = Updater::IsUpdating();
+                    const std::string upd_msg = Updater::GetStatusMessage();
+                    Text("Module update");
+                    if (updating)
+                    {
+                        SameLine(content_w - 90.0f * scale);
+                        TextDisabled("Updating...");
+                    }
+                    else if (update_avail)
+                    {
+                        SameLine(content_w - 72.0f * scale);
+                        if (Button("Update", ImVec2(72.0f * scale, 26.0f * scale)))
+                            Updater::TriggerUpdate();
+                    }
+                    else
+                    {
+                        SameLine(content_w - 72.0f * scale);
+                        if (Button("Check", ImVec2(72.0f * scale, 26.0f * scale)))
+                            Updater::TriggerUpdate(false);
+                    }
+                    TextDisabled(upd_msg.empty() ? "Up to date" : upd_msg.c_str());
                     Separator();
                     Spacing();
 
