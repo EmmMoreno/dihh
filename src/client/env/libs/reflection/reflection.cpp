@@ -693,7 +693,8 @@ struct MainImageRange
 // Avoids a Psapi dependency: GetModuleHandleW is in kernel32, already linked.
 const MainImageRange& main_image_range()
 {
-    static const MainImageRange range = []() -> MainImageRange {
+    static const MainImageRange range = []() -> MainImageRange
+    {
         HMODULE module = GetModuleHandleW(nullptr);
         if (!module)
             return {};
@@ -703,9 +704,8 @@ const MainImageRange& main_image_range()
             dos.e_lfanew > 0x100000)
             return {};
         IMAGE_NT_HEADERS64 nt{};
-        if (!read_value(base + static_cast<uintptr_t>(dos.e_lfanew), nt) ||
-            nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
-            nt.OptionalHeader.SizeOfImage == 0)
+        if (!read_value(base + static_cast<uintptr_t>(dos.e_lfanew), nt) || nt.Signature != IMAGE_NT_SIGNATURE ||
+            nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC || nt.OptionalHeader.SizeOfImage == 0)
             return {};
         return {base, base + nt.OptionalHeader.SizeOfImage};
     }();
@@ -1565,8 +1565,7 @@ int getcallbackthread(lua_State* L)
         !read_value(Callback + ClientOffsets::CallbackChain::CaptureContext, CallbackContext) || !CallbackContext ||
         !read_value(CallbackContext + ClientOffsets::CallbackChain::ContextLiveRef, LiveThreadRef) || !LiveThreadRef ||
         !read_value(LiveThreadRef + ClientOffsets::CallbackChain::LiveRefThread, CallbackThread) || !CallbackThread ||
-        !can_read(CallbackThread, 0x40) ||
-        reinterpret_cast<lua_State*>(CallbackThread)->tt != LUA_TTHREAD)
+        !can_read(CallbackThread, 0x40) || reinterpret_cast<lua_State*>(CallbackThread)->tt != LUA_TTHREAD)
     {
         lua_pushnil(L);
         return 1;

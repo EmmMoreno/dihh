@@ -3199,12 +3199,12 @@ static int sig_cfiresignal(lua_State* L)
     const uintptr_t probeEvent = *static_cast<uintptr_t*>(lua_touserdata(L, 1));
     uintptr_t probeOwner = 0;
     char probeClass[128] = {};
-    const bool whitelisted = probeEvent && IsPointerValid(reinterpret_cast<const void*>(probeEvent)) &&
-                             signal_safe_read(reinterpret_cast<void*>(probeEvent + ClientOffsets::RemoteEvent::OwningInstance),
-                                              &probeOwner, sizeof(probeOwner)) &&
-                             probeOwner && IsPointerValid(reinterpret_cast<const void*>(probeOwner)) &&
-                             read_instance_class_name(probeOwner, probeClass, sizeof(probeClass)) &&
-                             IsReplicableClass(probeClass);
+    const bool whitelisted =
+        probeEvent && IsPointerValid(reinterpret_cast<const void*>(probeEvent)) &&
+        signal_safe_read(reinterpret_cast<void*>(probeEvent + ClientOffsets::RemoteEvent::OwningInstance), &probeOwner,
+                         sizeof(probeOwner)) &&
+        probeOwner && IsPointerValid(reinterpret_cast<const void*>(probeOwner)) &&
+        read_instance_class_name(probeOwner, probeClass, sizeof(probeClass)) && IsReplicableClass(probeClass);
     if (whitelisted)
         return replicatesignal(L);
     return firesignal_impl(L, true);

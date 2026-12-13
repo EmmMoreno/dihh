@@ -611,7 +611,7 @@ int debug_getprotos(lua_State* L)
             if (!proto)
                 continue;
             push_proto_proxy(L, proto, ownerIdx); // leaves proxy on top
-            lua_rawseti(L, -2, i + 1);           // table key stays i+1 slot; proxy popped
+            lua_rawseti(L, -2, i + 1);            // table key stays i+1 slot; proxy popped
         }
     }
     else

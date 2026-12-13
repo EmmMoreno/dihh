@@ -362,8 +362,7 @@ bool RestoreNamecallAtom(lua_State* L)
     for (auto it = frames.begin(); it != frames.end();)
     {
         CallInfo* frame = (it->Depth > 0 && it->Depth <= depth) ? (L->base_ci + it->Depth) : nullptr;
-        const bool active =
-            frame && frame->func && ttisfunction(frame->func) && clvalue(frame->func) == it->Target;
+        const bool active = frame && frame->func && ttisfunction(frame->func) && clvalue(frame->func) == it->Target;
         if (!active)
         {
             ReleaseNamecallFrame(L, *it);
@@ -1664,7 +1663,8 @@ void LoadstringRawRefDtor(lua_State* L, void* data)
 
 int LoadstringDispatch(lua_State* L);
 
-int PushLoadstringWrapper(lua_State* L, const std::string& Source, const std::string& ChunkName, const std::string& Bytecode)
+int PushLoadstringWrapper(lua_State* L, const std::string& Source, const std::string& ChunkName,
+                          const std::string& Bytecode)
 {
     lua_pushlstring(L, Source.data(), Source.size());
     lua_pushlstring(L, ChunkName.data(), ChunkName.size());
@@ -1747,14 +1747,13 @@ int loadstring(lua_State* L)
 
     if (sourceLen >= 16384 && lua_isyieldable(L))
     {
-        return Yielding::YieldExecution(
-            L,
-            [Source, ChunkName]() mutable -> std::function<int(lua_State*)>
-            {
-                std::string Bytecode = Execution::CompileScript(Source);
-                return [Source, ChunkName, Bytecode](lua_State* L) -> int
-                { return PushLoadstringWrapper(L, Source, ChunkName, Bytecode); };
-            });
+        return Yielding::YieldExecution(L,
+                                        [Source, ChunkName]() mutable -> std::function<int(lua_State*)>
+                                        {
+                                            std::string Bytecode = Execution::CompileScript(Source);
+                                            return [Source, ChunkName, Bytecode](lua_State* L) -> int
+                                            { return PushLoadstringWrapper(L, Source, ChunkName, Bytecode); };
+                                        });
     }
 
     std::string Bytecode = Execution::CompileScript(Source);

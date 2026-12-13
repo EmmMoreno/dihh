@@ -36,10 +36,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
-#include <mutex>
-#include <thread>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -1422,7 +1422,8 @@ void PushGCObjects(lua_State* L, bool includeTables, bool liveFirst)
                 {
                     if (TString* s = cl->c.debugname)
                         markObj(reinterpret_cast<GCObject*>(s));
-                    const size_t need = offsetof(Closure, c.upvals) + static_cast<size_t>(cl->nupvalues) * sizeof(TValue);
+                    const size_t need =
+                        offsetof(Closure, c.upvals) + static_cast<size_t>(cl->nupvalues) * sizeof(TValue);
                     if (rangeOk(cl, need))
                     {
                         for (int i = 0; i < cl->nupvalues; ++i)
@@ -1433,7 +1434,8 @@ void PushGCObjects(lua_State* L, bool includeTables, bool liveFirst)
                 {
                     if (cl->l.p)
                         markObj(reinterpret_cast<GCObject*>(cl->l.p));
-                    const size_t need = offsetof(Closure, l.uprefs) + static_cast<size_t>(cl->nupvalues) * sizeof(TValue);
+                    const size_t need =
+                        offsetof(Closure, l.uprefs) + static_cast<size_t>(cl->nupvalues) * sizeof(TValue);
                     if (rangeOk(cl, need))
                     {
                         for (int i = 0; i < cl->nupvalues; ++i)
@@ -1457,7 +1459,8 @@ void PushGCObjects(lua_State* L, bool includeTables, bool liveFirst)
                 {
                     const ptrdiff_t cnt = th->top - th->stack;
                     const int cap = th->stacksize;
-                    if (cnt >= 0 && cnt <= cap && cnt <= (1 << 20) && rangeOk(th->stack, static_cast<size_t>(cnt) * sizeof(TValue)))
+                    if (cnt >= 0 && cnt <= cap && cnt <= (1 << 20) &&
+                        rangeOk(th->stack, static_cast<size_t>(cnt) * sizeof(TValue)))
                     {
                         for (StkId s = th->stack; s < th->top; ++s)
                             markVal(s);
@@ -1483,7 +1486,8 @@ void PushGCObjects(lua_State* L, bool includeTables, bool liveFirst)
                     markObj(reinterpret_cast<GCObject*>(s));
                 if (TString* s = f->debugname)
                     markObj(reinterpret_cast<GCObject*>(s));
-                if (f->sizek > 0 && f->k && f->sizek <= (1 << 20) && rangeOk(f->k, static_cast<size_t>(f->sizek) * sizeof(TValue)))
+                if (f->sizek > 0 && f->k && f->sizek <= (1 << 20) &&
+                    rangeOk(f->k, static_cast<size_t>(f->sizek) * sizeof(TValue)))
                 {
                     for (int i = 0; i < f->sizek; ++i)
                         markVal(&f->k[i]);
@@ -1497,7 +1501,8 @@ void PushGCObjects(lua_State* L, bool includeTables, bool liveFirst)
                             markObj(reinterpret_cast<GCObject*>(f->upvalues[i]));
                     }
                 }
-                if (f->sizep > 0 && f->p && f->sizep <= (1 << 20) && rangeOk(f->p, static_cast<size_t>(f->sizep) * sizeof(Proto*)))
+                if (f->sizep > 0 && f->p && f->sizep <= (1 << 20) &&
+                    rangeOk(f->p, static_cast<size_t>(f->sizep) * sizeof(Proto*)))
                 {
                     for (int i = 0; i < f->sizep; ++i)
                     {
@@ -1579,42 +1584,42 @@ void PushGCObjects(lua_State* L, bool includeTables, bool liveFirst)
     GCContext.seen = &seen;
     const auto visitOnce = [&]()
     {
-        luaM_visitgco(L, &GCContext,
-                      [](void* ctx, lua_Page* page, GCObject* gcObj) -> bool
-                      {
-                          const auto context = static_cast<GCOContext*>(ctx);
-                          const auto luaThread = context->luaThread;
+        luaM_visitgco(
+            L, &GCContext,
+            [](void* ctx, lua_Page* page, GCObject* gcObj) -> bool
+            {
+                const auto context = static_cast<GCOContext*>(ctx);
+                const auto luaThread = context->luaThread;
 
-                          // No isdead filter: a just-allocated object can carry the
-                          // other white bit mid-cycle and look dead until marking
-                          // reaches it, yet its block is still valid (freed blocks
-                          // already read LUA_TNIL in visitpage, and the raised
-                          // GCthreshold above stops any sweep during the walk).
-                          const auto gcObjectType = gcObj->gch.tt;
-                          if (gcObjectType == LUA_TFUNCTION ||
-                              (context->includeTables &&
-                               (gcObjectType == LUA_TTABLE || gcObjectType == LUA_TTHREAD || gcObjectType == LUA_TUSERDATA ||
-                                gcObjectType == LUA_TBUFFER)))
-                          {
-                              if (context->liveFirst && context->phase == 0 &&
-                                  (!context->liveSet->count(gcObj) || isdead(luaThread->global, gcObj)))
-                                  return false;
-                              if (context->liveFirst && context->phase == 1 && !context->liveSet->count(gcObj))
-                                  return false;
-                              if (!context->seen->insert(gcObj).second)
-                                  return false;
+                // No isdead filter: a just-allocated object can carry the
+                // other white bit mid-cycle and look dead until marking
+                // reaches it, yet its block is still valid (freed blocks
+                // already read LUA_TNIL in visitpage, and the raised
+                // GCthreshold above stops any sweep during the walk).
+                const auto gcObjectType = gcObj->gch.tt;
+                if (gcObjectType == LUA_TFUNCTION ||
+                    (context->includeTables && (gcObjectType == LUA_TTABLE || gcObjectType == LUA_TTHREAD ||
+                                                gcObjectType == LUA_TUSERDATA || gcObjectType == LUA_TBUFFER)))
+                {
+                    if (context->liveFirst && context->phase == 0 &&
+                        (!context->liveSet->count(gcObj) || isdead(luaThread->global, gcObj)))
+                        return false;
+                    if (context->liveFirst && context->phase == 1 && !context->liveSet->count(gcObj))
+                        return false;
+                    if (!context->seen->insert(gcObj).second)
+                        return false;
 
-                              lua_rawcheckstack(luaThread, 2);
-                              luaThread->top->value.gc = gcObj;
-                              luaThread->top->tt = gcObjectType;
-                              incr_top(luaThread);
+                    lua_rawcheckstack(luaThread, 2);
+                    luaThread->top->value.gc = gcObj;
+                    luaThread->top->tt = gcObjectType;
+                    incr_top(luaThread);
 
-                              const auto newTableIndex = ++context->itemsFound;
-                              lua_rawseti(luaThread, -2, newTableIndex);
-                          }
+                    const auto newTableIndex = ++context->itemsFound;
+                    lua_rawseti(luaThread, -2, newTableIndex);
+                }
 
-                          return false;
-                      });
+                return false;
+            });
     };
 
     for (int phase = liveFirst ? 0 : 1; phase < (liveFirst ? 3 : 2); ++phase)

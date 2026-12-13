@@ -1617,9 +1617,9 @@ int saveinstanceoptions_new(lua_State* L)
     lua_setfield(L, -2, ("FilePath"));
     lua_pushstring(L, (""));
     lua_setfield(L, -2, ("FileName"));
-    const char* const boolFields[] = {("IgnoreArchivable"), ("SavePlayerCharacters"), ("SavePlayers"),
-                                      ("DisableCompression"), ("DecompileScripts"), ("SaveNonCreatable"),
-                                      ("SaveNilInstances"), ("CopyToClipboard"), ("noscripts")};
+    const char* const boolFields[] = {("IgnoreArchivable"),   ("SavePlayerCharacters"), ("SavePlayers"),
+                                      ("DisableCompression"), ("DecompileScripts"),     ("SaveNonCreatable"),
+                                      ("SaveNilInstances"),   ("CopyToClipboard"),      ("noscripts")};
     for (const char* field : boolFields)
     {
         lua_pushboolean(L, false);
