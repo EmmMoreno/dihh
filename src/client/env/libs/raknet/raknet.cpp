@@ -1,6 +1,7 @@
 #include "client/env/libs/raknet/Raknet.hpp"
 
 #include "client/env/env.hpp"
+#include "core/features/feature_gates.hpp"
 #include "core/globals.hpp"
 #include "core/roblox/offsets/update.hpp"
 #include "utils/utils.hpp"
@@ -18,6 +19,24 @@
 #include <vector>
 namespace Raknet
 {
+namespace
+{
+bool VtablePointsTo(uintptr_t instance, void** vtable) noexcept
+{
+    if (!instance || !vtable)
+        return false;
+
+    __try
+    {
+        return *reinterpret_cast<void***>(instance) == vtable;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+} // namespace
+
 bool NetReader::read(void* out, uint32_t len)
 {
     if (pos + len > n)
@@ -231,6 +250,76 @@ void MarkLastPacketBlocked()
         packetLog.back().blocked = true;
 }
 
+static int pktctx_table_block(lua_State* L)
+{
+    luaL_checktype(L, 1, LUA_TTABLE);
+    lua_pushboolean(L, true);
+    lua_setfield(L, 1, ("Blocked"));
+    return 0;
+}
+
+static int pktctx_table_setdata(lua_State* L)
+{
+    luaL_checktype(L, 1, LUA_TTABLE);
+    std::string bytes;
+    if (lua_isstring(L, 2))
+    {
+        size_t len = 0;
+        const char* s = lua_tolstring(L, 2, &len);
+        bytes.assign(s, len);
+    }
+    else if (lua_type(L, 2) == LUA_TBUFFER)
+    {
+        size_t len = 0;
+        const void* b = lua_tobuffer(L, 2, &len);
+        bytes.assign((const char*)b, len);
+    }
+    else if (lua_istable(L, 2))
+    {
+        const int len = (int)lua_objlen(L, 2);
+        if (len < 0 || len > (1 << 20))
+            luaL_argerror(L, 2, ("packet data too large"));
+        bytes.resize(len);
+        for (int i = 0; i < len; ++i)
+        {
+            lua_rawgeti(L, 2, i + 1);
+            bytes[i] = (char)lua_tointeger(L, -1);
+            lua_pop(L, 1);
+        }
+    }
+    else
+        luaL_typeerror(L, 2, ("buffer, string, or table"));
+
+    lua_pushlstring(L, bytes.data(), bytes.size());
+    lua_setfield(L, 1, ("AsString"));
+    lua_pushinteger(L, (lua_Integer)bytes.size());
+    lua_setfield(L, 1, ("Size"));
+    lua_newtable(L);
+    for (size_t i = 0; i < bytes.size(); ++i)
+    {
+        lua_pushinteger(L, (int)(uint8_t)bytes[i]);
+        lua_rawseti(L, -2, (lua_Integer)(i + 1));
+    }
+    lua_setfield(L, 1, ("Bytes"));
+
+    const int base = lua_gettop(L);
+    lua_getglobal(L, ("buffer"));
+    if (lua_istable(L, -1))
+    {
+        lua_getfield(L, -1, ("fromstring"));
+        if (lua_isfunction(L, -1))
+        {
+            lua_pushlstring(L, bytes.data(), bytes.size());
+            if (lua_pcall(L, 1, 1, 0) == LUA_OK)
+                lua_setfield(L, 1, ("AsBuffer"));
+            else
+                lua_pop(L, 1);
+        }
+    }
+    lua_settop(L, base);
+    return 0;
+}
+
 void pushPacketUserdata(lua_State* L, uint8_t* bytes, uint32_t size, PacketPriority priority,
                         PacketReliability reliability, char orderingChannel)
 {
@@ -293,6 +382,12 @@ void pushPacketUserdata(lua_State* L, uint8_t* bytes, uint32_t size, PacketPrior
     // AsString
     lua_pushlstring(L, reinterpret_cast<const char*>(bytes), size);
     lua_setfield(L, -2, ("AsString"));
+    lua_pushboolean(L, false);
+    lua_setfield(L, -2, ("Blocked"));
+    lua_pushcfunction(L, pktctx_table_block, ("RaknetPacket.Block"));
+    lua_setfield(L, -2, ("Block"));
+    lua_pushcfunction(L, pktctx_table_setdata, ("RaknetPacket.SetData"));
+    lua_setfield(L, -2, ("SetData"));
 }
 
 static std::vector<int> CollectRefs(const std::vector<LuaCallbacks>& cbs)
@@ -1426,6 +1521,43 @@ static int pktctx_block(lua_State* L)
         ctx->blocked = true;
     return 0;
 }
+static int pktctx_setdata(lua_State* L)
+{
+    PacketContextUD* ctx = (PacketContextUD*)lua_touserdata(L, 1);
+    if (!ctx)
+        return 0;
+    if (lua_isstring(L, 2))
+    {
+        size_t len = 0;
+        const char* s = lua_tolstring(L, 2, &len);
+        ctx->modifiedBytes.assign((const uint8_t*)s, (const uint8_t*)s + len);
+        ctx->modified = true;
+    }
+    else if (lua_type(L, 2) == LUA_TBUFFER)
+    {
+        size_t len = 0;
+        const void* b = lua_tobuffer(L, 2, &len);
+        ctx->modifiedBytes.assign((const uint8_t*)b, (const uint8_t*)b + len);
+        ctx->modified = true;
+    }
+    else if (lua_istable(L, 2))
+    {
+        int len = (int)lua_objlen(L, 2);
+        if (len < 0 || len > (1 << 20))
+            luaL_argerror(L, 2, ("packet data too large"));
+        ctx->modifiedBytes.resize(len);
+        for (int i = 0; i < len; i++)
+        {
+            lua_rawgeti(L, 2, i + 1);
+            ctx->modifiedBytes[i] = (uint8_t)lua_tointeger(L, -1);
+            lua_pop(L, 1);
+        }
+        ctx->modified = true;
+    }
+    else
+        luaL_typeerror(L, 2, ("buffer, string, or table"));
+    return 0;
+}
 static int pktctx_index(lua_State* L)
 {
     PacketContextUD* ctx = (PacketContextUD*)lua_touserdata(L, 1);
@@ -1438,6 +1570,11 @@ static int pktctx_index(lua_State* L)
     if (strcmp(key, ("Block")) == 0)
     {
         lua_pushcfunction(L, pktctx_block, ("RaknetPacketCtx.Block"));
+        return 1;
+    }
+    if (strcmp(key, ("SetData")) == 0)
+    {
+        lua_pushcfunction(L, pktctx_setdata, ("RaknetPacketCtx.SetData"));
         return 1;
     }
     if (strcmp(key, ("Size")) == 0 || strcmp(key, ("Length")) == 0)
@@ -1575,9 +1712,12 @@ void ResetHook(bool restoreEngineVtables)
 {
 
     // During DataModel teardown the RakNet/RbxTransport objects may already
-    // be freed. CheckMemory only proves the pages are committed, not that
-    // corrupts the heap and crashes a few seconds later in engine code.
-    if (restoreEngineVtables && RakPeer_instance && original_vftable_saved && CheckMemory(RakPeer_instance))
+    // be freed. CheckMemory only proves that pages are committed, not that
+    // the owner is still alive. Restore only when `restoreEngineVtables` is
+    // requested, or when the same object still has this module's shadow vtable;
+    // in the latter case leaving it installed would call cleared hook targets.
+    if (RakPeer_instance && original_vftable_saved && CheckMemory(RakPeer_instance) &&
+        (restoreEngineVtables || VtablePointsTo(RakPeer_instance, current_vftable)))
     {
         *reinterpret_cast<void***>(RakPeer_instance) = original_vftable_saved;
     }
@@ -1591,7 +1731,8 @@ void ResetHook(bool restoreEngineVtables)
     RakPeer_instance = 0;
     original_raknet_send = nullptr;
     original_raknet_receive = nullptr;
-    if (restoreEngineVtables && RbxConn_instance && rbxconn_orig_vftable && CheckMemory(RbxConn_instance))
+    if (RbxConn_instance && rbxconn_orig_vftable && CheckMemory(RbxConn_instance) &&
+        (restoreEngineVtables || VtablePointsTo(RbxConn_instance, rbxconn_new_vftable)))
     {
         *reinterpret_cast<void***>(RbxConn_instance) = rbxconn_orig_vftable;
     }
@@ -1618,6 +1759,12 @@ void ResetHook(bool restoreEngineVtables)
         OnSharedReceiveCallbacks.clear();
     }
 }
+int raknet_is_enabled(lua_State* L)
+{
+    lua_pushboolean(L, FeatureGates::RaknetEnabled() ? 1 : 0);
+    return 1;
+}
+
 void register_lib(lua_State* L)
 {
     funcnameinc = 0;
@@ -1666,6 +1813,7 @@ void register_lib(lua_State* L)
     lua_pop(L, 1);
 
     lua_newtable(L);
+    Environment->make_table_function(L, ("is_enabled"), raknet_is_enabled, funcnameinc++);
     Environment->make_table_function(L, ("desync"), raknet_desync, funcnameinc++);
     Environment->make_table_function(L, ("add_send_hook"), raknet_add_send_hook, funcnameinc++);
     Environment->make_table_function(L, ("addsendhook"), raknet_add_send_hook, funcnameinc++);

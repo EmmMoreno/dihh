@@ -183,6 +183,7 @@ bool NeedsDiagScan();
 void DiagScan(lua_State* L, uintptr_t recvJob);
 
 int raknet_desync(lua_State* L);
+int raknet_is_enabled(lua_State* L);
 int raknet_add_send_hook(lua_State* L);
 int raknet_remove_send_hook(lua_State* L);
 int raknet_add_receive_hook(lua_State* L);

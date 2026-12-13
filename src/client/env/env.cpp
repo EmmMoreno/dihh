@@ -3,6 +3,7 @@
 #include "client/env/hooks/hooks.hpp"
 #include "client/env/libs/drawing/helpers/immediate.hpp"
 #include "core/diagnostics/log.hpp"
+#include "core/features/feature_gates.hpp"
 #include "core/globals.hpp"
 #include "core/roblox/offsets/update.hpp"
 #include "handler/tp_handler.hpp"
@@ -125,6 +126,7 @@ void EnvironmentAPI::ResetState()
 #include "client/env/libs/debug/debug.hpp"
 #include "client/env/libs/drawing/drawing.hpp"
 #include "client/env/libs/drawing/helpers/immediate.hpp"
+#include "client/env/libs/emu/emu.hpp"
 #include "client/env/libs/file_dialog/file_dialog.hpp"
 #include "client/env/libs/filesystem/filesystem.hpp"
 #include "client/env/libs/http/http.hpp"
@@ -154,6 +156,7 @@ namespace Drawing = ::Drawing;
 namespace DrawingImmediate = ::DrawingImmediate;
 namespace FileDialog = ::FileDialog;
 namespace Filesystem = ::Filesystem;
+namespace Emu = ::Emu;
 namespace Input = ::Input;
 namespace Instance = ::Instance;
 namespace LuaStateProxy = ::LuaStateProxy;
@@ -693,9 +696,12 @@ void EnvironmentAPI::initalizeEnvironment(lua_State* L)
     module::core::environment::Regex::register_lib(LuaState);
     module::core::environment::FileDialog::register_lib(LuaState);
     module::core::environment::Bit::register_lib(LuaState);
+    module::core::environment::Emu::register_lib(LuaState);
     module::core::environment::Reflection::register_lib(LuaState);
-    module::core::environment::Oth::register_lib(LuaState);
-    module::core::environment::Raknet::register_lib(LuaState);
+    if (FeatureGates::OthEnabled())
+        module::core::environment::Oth::register_lib(LuaState);
+    if (FeatureGates::RaknetEnabled())
+        module::core::environment::Raknet::register_lib(LuaState);
     module::core::environment::DrawingImmediate::register_lib(LuaState);
     module::core::environment::LuaStateProxy::register_lib(LuaState);
     module::core::environment::Actor::register_lib(LuaState);
@@ -706,6 +712,12 @@ void EnvironmentAPI::initalizeEnvironment(lua_State* L)
     else
         LOGF("Environment", "initialize_hooks skipped (stage %d)", Shared::InitStage);
     LOGF("Environment", "initalizeEnvironment: hooks done");
+
+    // debug.info must recognize ProtoProxy inactive protos; patch native db_info.
+    Closures::ensure_debug_info_hook(LuaState);
+    // getfenv/setfenv must resolve loadstring chunks from the first call, not
+    // only after hookfunction/newcclosure happens to install them.
+    Closures::ensure_fenv_globals(LuaState);
     lua_pushvalue(L, LUA_GLOBALSINDEX);
     lua_setglobal(L, ("_G"));
     lua_newtable(L);
@@ -809,7 +821,9 @@ end
 
 Signal.Destroy = Signal.DisconnectAll
 
-getgenv().Signal = Signal)LUA";
+getgenv().Signal = Signal
+getgenv().VoltSignal = Signal
+getgenv().RealSignal = Signal)LUA";
     std::string websocketScript = R"LUA(
 do
     local WebSocket = {}
@@ -939,6 +953,829 @@ do
     _G.websocket = WebSocket
     shared.WebSocket = WebSocket
     shared.websocket = WebSocket
+end
+)LUA";
+
+    std::string jsonScript = R"LUA(
+do
+    local genv = getgenv()
+    local NULLVAL = setmetatable({}, { __tostring = function() return "null" end })
+    local ArrayMT = { __jsonKind = "array" }
+    local ObjectMT = { __jsonKind = "object" }
+    local json = { null = NULLVAL }
+
+    local function clampDepth(v)
+        if type(v) ~= "number" then return 512 end
+        v = math.floor(v)
+        if v < 1 then return 1 end
+        if v > 4096 then return 4096 end
+        return v
+    end
+    local function kindOf(t)
+        if type(t) ~= "table" then return nil end
+        local mt = getmetatable(t)
+        local k = mt and rawget(mt, "__jsonKind")
+        if k == "array" or k == "object" then return k end
+        local n = 0
+        for key in pairs(t) do
+            if type(key) ~= "number" or math.floor(key) ~= key or key < 1 then return "object" end
+            if key > n then n = key end
+        end
+        if n == 0 then return "object" end
+        for i = 1, n do if rawget(t, i) == nil then return "object" end end
+        return "array"
+    end
+    local function escapeStr(s)
+        local out = {}
+        for i = 1, #s do
+            local b = string.byte(s, i)
+            if b == 34 then out[#out + 1] = '\\"'
+            elseif b == 92 then out[#out + 1] = "\\\\"
+            elseif b == 8 then out[#out + 1] = "\\b"
+            elseif b == 12 then out[#out + 1] = "\\f"
+            elseif b == 10 then out[#out + 1] = "\\n"
+            elseif b == 13 then out[#out + 1] = "\\r"
+            elseif b == 9 then out[#out + 1] = "\\t"
+            elseif b < 32 then out[#out + 1] = string.format("\\u%04x", b)
+            else out[#out + 1] = string.char(b) end
+        end
+        return table.concat(out)
+    end
+    local function utf8FromCp(cp)
+        if cp < 0x80 then return string.char(cp)
+        elseif cp < 0x800 then return string.char(0xC0 + (cp // 64), 0x80 + (cp % 64))
+        elseif cp < 0x10000 then return string.char(0xE0 + (cp // 4096), 0x80 + ((cp // 64) % 64), 0x80 + (cp % 64))
+        else return string.char(0xF0 + (cp // 262144), 0x80 + ((cp // 4096) % 64), 0x80 + ((cp // 64) % 64), 0x80 + (cp % 64)) end
+    end
+
+    local function parseJSON(text, opts)
+        local len = #text
+        local pos = 1
+        local function err(msg)
+            error({ msg = msg, pos = pos }, 0)
+        end
+        local function peek()
+            if pos > len then return nil end
+            return string.byte(text, pos)
+        end
+        local function skipWs()
+            while pos <= len do
+                local b = string.byte(text, pos)
+                if b == 32 or b == 9 or b == 10 or b == 13 then pos = pos + 1 else break end
+            end
+        end
+        local function parseString()
+            pos = pos + 1
+            local out = {}
+            while true do
+                if pos > len then err("unterminated string") end
+                local b = string.byte(text, pos)
+                if b == 34 then
+                    pos = pos + 1
+                    return table.concat(out)
+                elseif b == 92 then
+                    pos = pos + 1
+                    if pos > len then err("unterminated escape") end
+                    local e = string.byte(text, pos)
+                    pos = pos + 1
+                    local ch = string.char(e)
+                    if ch == '"' then out[#out + 1] = '"'
+                    elseif ch == "\\" then out[#out + 1] = "\\"
+                    elseif ch == "/" then out[#out + 1] = "/"
+                    elseif ch == "b" then out[#out + 1] = string.char(8)
+                    elseif ch == "f" then out[#out + 1] = string.char(12)
+                    elseif ch == "n" then out[#out + 1] = string.char(10)
+                    elseif ch == "r" then out[#out + 1] = string.char(13)
+                    elseif ch == "t" then out[#out + 1] = string.char(9)
+                    elseif ch == "u" then
+                        local function hex4()
+                            if pos + 3 > len then err("invalid unicode escape") end
+                            local h = string.sub(text, pos, pos + 3)
+                            if not string.match(h, "^%x%x%x%x$") then err("invalid unicode escape") end
+                            pos = pos + 4
+                            return tonumber(h, 16)
+                        end
+                        local cp = hex4()
+                        if cp >= 0xD800 and cp <= 0xDBFF then
+                            if string.byte(text, pos) == 92 and string.byte(text, pos + 1) == 117 then
+                                pos = pos + 2
+                                local lo = hex4()
+                                if lo < 0xDC00 or lo > 0xDFFF then err("invalid surrogate pair") end
+                                cp = 0x10000 + (cp - 0xD800) * 0x400 + (lo - 0xDC00)
+                            else
+                                err("unpaired surrogate")
+                            end
+                        elseif cp >= 0xDC00 and cp <= 0xDFFF then
+                            err("unpaired surrogate")
+                        end
+                        out[#out + 1] = utf8FromCp(cp)
+                    else
+                        err("invalid escape")
+                    end
+                elseif b < 32 then
+                    err("unescaped control character in string")
+                else
+                    out[#out + 1] = string.char(b)
+                    pos = pos + 1
+                end
+            end
+        end
+        local parseValue
+        parseValue = function(depth)
+            if depth > opts.maxDepth then err("maximum depth exceeded") end
+            skipWs()
+            local b = peek()
+            if b == nil then err("unexpected end of input") end
+            local c = string.char(b)
+            if c == '"' then
+                return parseString()
+            elseif c == "{" then
+                pos = pos + 1
+                local t = setmetatable({}, ObjectMT)
+                skipWs()
+                if peek() == 125 then pos = pos + 1 return t end
+                while true do
+                    skipWs()
+                    if peek() ~= 34 then err("expected string key") end
+                    local k = parseString()
+                    skipWs()
+                    if peek() ~= 58 then err("expected ':'") end
+                    pos = pos + 1
+                    t[k] = parseValue(depth + 1)
+                    skipWs()
+                    local nb = peek()
+                    if nb == 44 then pos = pos + 1
+                    elseif nb == 125 then pos = pos + 1 break
+                    else err("expected ',' or '}'") end
+                end
+                return t
+            elseif c == "[" then
+                pos = pos + 1
+                local t = setmetatable({}, ArrayMT)
+                skipWs()
+                if peek() == 93 then pos = pos + 1 return t end
+                local i = 0
+                while true do
+                    i = i + 1
+                    local v = parseValue(depth + 1)
+                    if v == nil then
+                        t[i] = NULLVAL
+                    else
+                        t[i] = v
+                    end
+                    skipWs()
+                    local nb = peek()
+                    if nb == 44 then pos = pos + 1
+                    elseif nb == 93 then pos = pos + 1 break
+                    else err("expected ',' or ']'") end
+                end
+                return t
+            elseif c == "t" then
+                if string.sub(text, pos, pos + 3) == "true" then pos = pos + 4 return true end
+                err("invalid literal")
+            elseif c == "f" then
+                if string.sub(text, pos, pos + 4) == "false" then pos = pos + 5 return false end
+                err("invalid literal")
+            elseif c == "n" then
+                if string.sub(text, pos, pos + 3) == "null" then
+                    pos = pos + 4
+                    if opts.useNull then return NULLVAL end
+                    return nil
+                end
+                err("invalid literal")
+            elseif c == "-" or (b >= 48 and b <= 57) then
+                local start = pos
+                if peek() == 45 then pos = pos + 1 end
+                local first = peek()
+                if first == nil then err("invalid number") end
+                if first == 48 then
+                    pos = pos + 1
+                elseif first >= 49 and first <= 57 then
+                    while pos <= len do
+                        local d = string.byte(text, pos)
+                        if d < 48 or d > 57 then break end
+                        pos = pos + 1
+                    end
+                else
+                    err("invalid number")
+                end
+                if peek() == 46 then
+                    pos = pos + 1
+                    local d = peek()
+                    if d == nil or d < 48 or d > 57 then err("invalid number") end
+                    while pos <= len do
+                        local dd = string.byte(text, pos)
+                        if dd < 48 or dd > 57 then break end
+                        pos = pos + 1
+                    end
+                end
+                local eb = peek()
+                if eb == 101 or eb == 69 then
+                    pos = pos + 1
+                    local sb = peek()
+                    if sb == 43 or sb == 45 then pos = pos + 1 end
+                    local d = peek()
+                    if d == nil or d < 48 or d > 57 then err("invalid number") end
+                    while pos <= len do
+                        local dd = string.byte(text, pos)
+                        if dd < 48 or dd > 57 then break end
+                        pos = pos + 1
+                    end
+                end
+                return tonumber(string.sub(text, start, pos - 1))
+            end
+            err("unexpected character")
+        end
+        skipWs()
+        local v = parseValue(1)
+        skipWs()
+        if pos <= len then err("trailing characters") end
+        return v
+    end
+
+    local function decodeOpts(o)
+        if o == nil then return { useNull = true, maxDepth = 512 } end
+        if type(o) == "boolean" then return { useNull = o, maxDepth = 512 } end
+        if type(o) ~= "table" then error("decode options must be a boolean or table", 3) end
+        local useNull = o.useNull
+        if useNull == nil then useNull = true elseif type(useNull) ~= "boolean" then error("useNull must be a boolean", 3) end
+        return { useNull = useNull, maxDepth = clampDepth(o.maxDepth) }
+    end
+    local function checkJsonString(v, fname)
+        if type(v) ~= "string" then error(fname .. " expects a string", 3) end
+        return v
+    end
+    local function parseProtected(text, opts)
+        local ok, a = pcall(parseJSON, text, opts)
+        if ok then return true, a end
+        if type(a) == "table" and a.msg then return false, nil, a.msg, a.pos end
+        return false, nil, tostring(a), 1
+    end
+
+    local function encodeOpts(o, forcePretty)
+        local r = { pretty = false, indent = "  ", sortKeys = false, emptyTableAsArray = false, errorOnUnsupported = false, invalidNull = false, maxDepth = 512 }
+        if o == nil then
+        elseif type(o) == "boolean" then
+            r.pretty = o
+        elseif type(o) == "number" then
+            r.pretty = true
+            local n = math.floor(o)
+            if n < 0 then n = 0 elseif n > 16 then n = 16 end
+            r.indent = string.rep(" ", n)
+        elseif type(o) == "string" then
+            r.pretty = true
+            r.indent = string.sub(o, 1, 32)
+        elseif type(o) == "table" then
+            if o.pretty ~= nil then r.pretty = o.pretty and true or false end
+            if o.sortKeys ~= nil then r.sortKeys = o.sortKeys and true or false end
+            if o.emptyTableAsArray ~= nil then r.emptyTableAsArray = o.emptyTableAsArray and true or false end
+            if o.errorOnUnsupported ~= nil then r.errorOnUnsupported = o.errorOnUnsupported and true or false end
+            if o.encodeInvalidNumbersAsNull ~= nil then r.invalidNull = o.encodeInvalidNumbersAsNull and true or false end
+            if o.indent ~= nil then
+                if type(o.indent) ~= "string" then error("indent must be a string", 3) end
+                r.indent = string.sub(o.indent, 1, 32)
+            end
+            r.maxDepth = clampDepth(o.maxDepth)
+        else
+            error("encode options must be boolean, number, string, or table", 3)
+        end
+        if forcePretty then r.pretty = true end
+        return r
+    end
+
+    local encodeValue
+    encodeValue = function(v, opts, depth, level, active)
+        if depth > opts.maxDepth then error("maximum depth exceeded", 0) end
+        if v == NULLVAL then return "null" end
+        local tv = type(v)
+        if tv == "nil" then
+            return "null"
+        elseif tv == "boolean" then
+            return tostring(v)
+        elseif tv == "number" then
+            if v ~= v or v == math.huge or v == -math.huge then
+                if opts.invalidNull then return "null" end
+                error("cannot encode NaN or infinite number", 0)
+            end
+            if v == math.floor(v) and math.abs(v) < 9007199254740992 then return string.format("%d", v) end
+            return tostring(v)
+        elseif tv == "string" then
+            return '"' .. escapeStr(v) .. '"'
+        elseif tv == "table" then
+            if active[v] then error("cycle detected", 0) end
+            local kind = kindOf(v)
+            local count = 0
+            for _ in pairs(v) do count = count + 1 end
+            local asArray = kind == "array" or (count == 0 and opts.emptyTableAsArray)
+            active[v] = true
+            local result
+            if asArray then
+                local parts = {}
+                for i = 1, #v do parts[#parts + 1] = encodeValue(rawget(v, i), opts, depth + 1, level + 1, active) end
+                if opts.pretty and #parts > 0 then
+                    local inner = string.rep(opts.indent, level + 1)
+                    local outer = string.rep(opts.indent, level)
+                    result = "[\n" .. inner .. table.concat(parts, ",\n" .. inner) .. "\n" .. outer .. "]"
+                else
+                    result = "[" .. table.concat(parts, ",") .. "]"
+                end
+            else
+                local keys = {}
+                for k in pairs(v) do keys[#keys + 1] = k end
+                if opts.sortKeys then table.sort(keys, function(a, b) return tostring(a) < tostring(b) end) end
+                local parts = {}
+                for _, k in ipairs(keys) do
+                    local ks
+                    if type(k) == "string" then ks = '"' .. escapeStr(k) .. '"'
+                    elseif type(k) == "number" then ks = '"' .. escapeStr(tostring(k)) .. '"'
+                    else error("object keys must be strings or numbers", 0) end
+                    local val = rawget(v, k)
+                    if val == nil then val = v[k] end
+                    parts[#parts + 1] = ks .. (opts.pretty and ": " or ":") .. encodeValue(val, opts, depth + 1, level + 1, active)
+                end
+                if opts.pretty and #parts > 0 then
+                    local inner = string.rep(opts.indent, level + 1)
+                    local outer = string.rep(opts.indent, level)
+                    result = "{\n" .. inner .. table.concat(parts, ",\n" .. inner) .. "\n" .. outer .. "}"
+                else
+                    result = "{" .. table.concat(parts, ",") .. "}"
+                end
+            end
+            active[v] = nil
+            return result
+        end
+        if opts.errorOnUnsupported then error("unsupported type: " .. tv, 0) end
+        return "null"
+    end
+    local function encodeImpl(v, o, forcePretty)
+        return encodeValue(v, encodeOpts(o, forcePretty), 1, 0, {})
+    end
+
+    json.decode = function(text, o)
+        checkJsonString(text, "json.decode")
+        local opts = decodeOpts(o)
+        local ok, v, msg, p = parseProtected(text, opts)
+        if ok then return v end
+        error(msg .. " at position " .. tostring(p), 0)
+    end
+    json.parse = json.decode
+    local function tryDecodeImpl(fname, text, options)
+        checkJsonString(text, fname)
+        local opts = decodeOpts(options)
+        local ok, v, msg, p = parseProtected(text, opts)
+        if ok then return true, v end
+        return false, nil, fname .. ": " .. msg .. " at position " .. tostring(p), p
+    end
+    json.tryDecode = function(text, options) return tryDecodeImpl("json.tryDecode", text, options) end
+    json.decodeSafe = function(text, options) return tryDecodeImpl("json.decodeSafe", text, options) end
+    json.validate = function(text, o)
+        checkJsonString(text, "json.validate")
+        local opts = decodeOpts(o)
+        local ok, v, msg, p = parseProtected(text, opts)
+        if ok then return true end
+        return false, "json.validate: " .. msg .. " at position " .. tostring(p), p
+    end
+    json.encode = function(v, o) return encodeImpl(v, o, false) end
+    json.stringify = json.encode
+    json.encodePretty = function(v, o) return encodeImpl(v, o, true) end
+    json.pretty = json.encodePretty
+    json.clone = function(v, o)
+        local text = encodeImpl(v, o, false)
+        return json.decode(text, { useNull = true, maxDepth = 4096 })
+    end
+    json.format = function(text, encOpts, decOpts)
+        checkJsonString(text, "json.format")
+        local v = json.decode(text, decOpts)
+        return encodeImpl(v, encOpts, true)
+    end
+    json.minify = function(text, decOpts)
+        checkJsonString(text, "json.minify")
+        local v = json.decode(text, decOpts)
+        return encodeImpl(v, nil, false)
+    end
+    json.array = function(src)
+        local t = setmetatable({}, ArrayMT)
+        if src == nil then return t end
+        if type(src) ~= "table" then error("json.array expects a table", 2) end
+        for i = 1, #src do t[i] = rawget(src, i) end
+        return t
+    end
+    json.object = function(src)
+        local t = setmetatable({}, ObjectMT)
+        if src == nil then return t end
+        if type(src) ~= "table" then error("json.object expects a table", 2) end
+        for k, v in pairs(src) do t[k] = v end
+        return t
+    end
+    json.isArray = function(v) return kindOf(v) == "array" end
+    json.isObject = function(v) return kindOf(v) == "object" end
+    json.isNull = function(v) return v == NULLVAL end
+    json.type = function(...)
+        if select("#", ...) == 0 then return "no value" end
+        local v = ...
+        if v == NULLVAL then return "null" end
+        if type(v) == "table" then return kindOf(v) end
+        return type(v)
+    end
+    json.escape = function(s)
+        checkJsonString(s, "json.escape")
+        return escapeStr(s)
+    end
+    json.quote = function(s)
+        checkJsonString(s, "json.quote")
+        return '"' .. escapeStr(s) .. '"'
+    end
+    json.unescape = function(s)
+        checkJsonString(s, "json.unescape")
+        local text = s
+        if string.sub(s, 1, 1) ~= '"' then text = '"' .. s .. '"' end
+        local ok, v, msg, p = parseProtected(text, { useNull = true, maxDepth = 512 })
+        if ok then return v end
+        error(msg .. " at position " .. tostring(p), 0)
+    end
+    json.keys = function(t)
+        if type(t) ~= "table" then error("json.keys expects a table", 2) end
+        local out = setmetatable({}, ArrayMT)
+        local i = 0
+        for k in pairs(t) do i = i + 1 out[i] = k end
+        return out
+    end
+    json.values = function(t)
+        if type(t) ~= "table" then error("json.values expects a table", 2) end
+        local out = setmetatable({}, ArrayMT)
+        local i = 0
+        for _, v in pairs(t) do i = i + 1 out[i] = v end
+        return out
+    end
+    json.getPath = function(obj, path, defaultValue)
+        if type(obj) ~= "table" then error("json.getPath expects a table", 2) end
+        local keys = {}
+        if type(path) == "string" then
+            for tok in string.gmatch(path, "[^%.]+") do keys[#keys + 1] = tok end
+        elseif type(path) == "table" then
+            for i = 1, #path do keys[#keys + 1] = path[i] end
+        else
+            error("json.getPath expects a string or table path", 2)
+        end
+        local cur = obj
+        for _, k in ipairs(keys) do
+            if type(cur) ~= "table" then return defaultValue end
+            if type(k) == "string" and string.match(k, "^-?%d+$") then
+                cur = rawget(cur, tonumber(k))
+            else
+                cur = cur[k]
+            end
+            if cur == nil then return defaultValue end
+        end
+        return cur
+    end
+    json.getpath = json.getPath
+
+    genv.json = json
+end
+)LUA";
+
+    std::string actorEventsScript = R"LUA(
+do
+    local genv = getgenv()
+    local added = Instance.new("BindableEvent")
+    added.Name = "on_actor_added"
+    genv.on_actor_added = added
+    local created = Signal.new()
+    genv.on_actor_state_created = created
+    local seen = {}
+    local function markAdded(actor)
+        if seen[actor] then return false end
+        seen[actor] = true
+        return true
+    end
+    pcall(function()
+        game.DescendantAdded:Connect(function(inst)
+            if typeof(inst) == "Instance" and inst:IsA("Actor") and markAdded(inst) then
+                added:Fire(inst)
+            end
+        end)
+    end)
+    local origRun = genv.run_on_actor
+    if type(origRun) == "function" then
+        local function wrap(...)
+            local args = table.pack(...)
+            local results = table.pack(origRun(table.unpack(args, 1, args.n)))
+            local actor = args[1]
+            if typeof(actor) == "Instance" and actor:IsA("Actor") then
+                if markAdded(actor) then added:Fire(actor) end
+                created:Fire(actor)
+            end
+            return table.unpack(results, 1, results.n)
+        end
+        genv.run_on_actor = wrap
+        genv.runonactor = wrap
+    end
+end
+)LUA";
+
+    std::string timeFilterScript = R"LUA(
+do
+    local genv = getgenv()
+    local MONTH_SEC = 30.436875 * 86400
+    local YEAR_SEC = 365.2425 * 86400
+
+    local DurationMT = {}
+    local function durationNew(sec)
+        return setmetatable({ _sec = sec }, DurationMT)
+    end
+    local function checkNumber(v, fname)
+        if type(v) ~= "number" then error(fname .. " expects a number", 3) end
+        return v
+    end
+    local Duration = {}
+    Duration.FromNanoseconds = function(v) return durationNew(checkNumber(v, "Duration.FromNanoseconds") * 1e-9) end
+    Duration.FromMicroseconds = function(v) return durationNew(checkNumber(v, "Duration.FromMicroseconds") * 1e-6) end
+    Duration.FromMilliseconds = function(v) return durationNew(checkNumber(v, "Duration.FromMilliseconds") * 1e-3) end
+    Duration.FromSeconds = function(v) return durationNew(checkNumber(v, "Duration.FromSeconds")) end
+    Duration.FromMinutes = function(v) return durationNew(checkNumber(v, "Duration.FromMinutes") * 60) end
+    Duration.FromHours = function(v) return durationNew(checkNumber(v, "Duration.FromHours") * 3600) end
+    Duration.FromDays = function(v) return durationNew(checkNumber(v, "Duration.FromDays") * 86400) end
+    Duration.FromMonths = function(v) return durationNew(checkNumber(v, "Duration.FromMonths") * MONTH_SEC) end
+    Duration.FromYears = function(v) return durationNew(checkNumber(v, "Duration.FromYears") * YEAR_SEC) end
+    Duration.TimeSinceEpoch = function() return durationNew(tick()) end
+    DurationMT.__index = function(self, k)
+        local sec = rawget(self, "_sec")
+        if sec == nil then return nil end
+        if k == "Seconds" then return sec
+        elseif k == "Nanoseconds" then return sec * 1e9
+        elseif k == "Microseconds" then return sec * 1e6
+        elseif k == "Milliseconds" then return sec * 1e3
+        elseif k == "Minutes" then return sec / 60
+        elseif k == "Hours" then return sec / 3600
+        elseif k == "Days" then return sec / 86400
+        elseif k == "Months" then return sec / MONTH_SEC
+        elseif k == "Years" then return sec / YEAR_SEC
+        end
+        return nil
+    end
+    DurationMT.__tostring = function(self) return "Duration(" .. tostring(rawget(self, "_sec")) .. "s)" end
+    DurationMT.__eq = function(a, b) return type(b) == "table" and rawget(a, "_sec") == rawget(b, "_sec") end
+    DurationMT.__lt = function(a, b) return rawget(a, "_sec") < rawget(b, "_sec") end
+    DurationMT.__le = function(a, b) return rawget(a, "_sec") <= rawget(b, "_sec") end
+    DurationMT.__add = function(a, b) return durationNew(rawget(a, "_sec") + rawget(b, "_sec")) end
+    DurationMT.__sub = function(a, b) return durationNew(rawget(a, "_sec") - rawget(b, "_sec")) end
+
+    local StopwatchMethods = {}
+    local StopwatchMT = {}
+    local function stopwatchElapsed(self)
+        local acc = rawget(self, "_accum") or 0
+        if rawget(self, "_running") then
+            acc = acc + (tick() - (rawget(self, "_startedAt") or tick()))
+        end
+        return durationNew(acc)
+    end
+    function StopwatchMethods.Start(self)
+        if not rawget(self, "_running") then
+            rawset(self, "_startedAt", tick())
+            rawset(self, "_running", true)
+        end
+    end
+    function StopwatchMethods.Stop(self)
+        if rawget(self, "_running") then
+            rawset(self, "_accum", (rawget(self, "_accum") or 0) + (tick() - rawget(self, "_startedAt")))
+            rawset(self, "_running", false)
+            rawset(self, "_startedAt", nil)
+        end
+    end
+    function StopwatchMethods.Reset(self)
+        rawset(self, "_accum", 0)
+        if rawget(self, "_running") then rawset(self, "_startedAt", tick()) end
+    end
+    StopwatchMT.__index = function(self, k)
+        if k == "ElapsedTime" then return stopwatchElapsed(self) end
+        return StopwatchMethods[k]
+    end
+    StopwatchMT.__tostring = function() return "Stopwatch" end
+    local Stopwatch = {
+        new = function()
+            return setmetatable({ _accum = 0, _running = false, _startedAt = nil }, StopwatchMT)
+        end,
+    }
+
+    local TimerMT = {}
+    local function timerSchedule(self)
+        local gen = (rawget(self, "_gen") or 0) + 1
+        rawset(self, "_gen", gen)
+        if not rawget(self, "_enabled") then return end
+        local interval = rawget(self, "_intervalSec") or 1
+        local startedAt = tick()
+        rawset(self, "_startedAt", startedAt)
+        rawset(self, "_deadline", startedAt + interval)
+        task.delay(interval, function()
+            if rawget(self, "_gen") ~= gen or not rawget(self, "_enabled") then return end
+            rawset(self, "_lastElapsedSec", tick() - startedAt)
+            local sig = rawget(self, "_onElapsed")
+            if sig then sig:Fire() end
+            local count = rawget(self, "_count")
+            if count ~= nil and count >= 0 then
+                count = count - 1
+                rawset(self, "_count", count)
+                if count <= 0 then
+                    rawset(self, "_enabled", false)
+                    rawset(self, "_gen", gen + 1)
+                    rawset(self, "_deadline", nil)
+                    return
+                end
+            end
+            timerSchedule(self)
+        end)
+    end
+    TimerMT.__index = function(self, k)
+        if k == "Enabled" then return rawget(self, "_enabled") and true or false
+        elseif k == "Interval" then return durationNew(rawget(self, "_intervalSec") or 1)
+        elseif k == "RepetitionCount" then return rawget(self, "_count")
+        elseif k == "TimeLeft" then
+            if not rawget(self, "_enabled") then return durationNew(0) end
+            local d = (rawget(self, "_deadline") or tick()) - tick()
+            if d < 0 then d = 0 end
+            return durationNew(d)
+        elseif k == "LastElapsed" then return durationNew(rawget(self, "_lastElapsedSec") or 0)
+        elseif k == "OnElapsed" then return rawget(self, "_onElapsed")
+        end
+        return nil
+    end
+    TimerMT.__newindex = function(self, k, v)
+        if k == "Enabled" then
+            if type(v) ~= "boolean" then error("Timer.Enabled must be a boolean", 2) end
+            rawset(self, "_enabled", v)
+            if v then
+                timerSchedule(self)
+            else
+                rawset(self, "_gen", (rawget(self, "_gen") or 0) + 1)
+                rawset(self, "_deadline", nil)
+            end
+        elseif k == "Interval" then
+            if type(v) ~= "table" or getmetatable(v) ~= DurationMT then
+                error("Timer.Interval must be a Duration", 2)
+            end
+            local sec = rawget(v, "_sec")
+            if sec ~= sec or sec <= 0 or sec == math.huge then
+                error("Timer.Interval must be finite and greater than zero", 2)
+            end
+            rawset(self, "_intervalSec", sec)
+            if rawget(self, "_enabled") then timerSchedule(self) end
+        elseif k == "RepetitionCount" then
+            if type(v) ~= "number" then error("Timer.RepetitionCount must be a number", 2) end
+            rawset(self, "_count", math.floor(v))
+            if rawget(self, "_enabled") and rawget(self, "_count") == 0 then
+                rawset(self, "_enabled", false)
+                rawset(self, "_gen", (rawget(self, "_gen") or 0) + 1)
+                rawset(self, "_deadline", nil)
+            end
+        else
+            rawset(self, k, v)
+        end
+    end
+    TimerMT.__tostring = function() return "Timer" end
+    local Timer = {
+        new = function()
+            local self = setmetatable({}, TimerMT)
+            rawset(self, "_enabled", false)
+            rawset(self, "_intervalSec", 1)
+            rawset(self, "_count", -1)
+            rawset(self, "_lastElapsedSec", 0)
+            rawset(self, "_gen", 0)
+            rawset(self, "_onElapsed", Signal.new())
+            return self
+        end,
+    }
+
+    local FilterMT = { __tostring = function(self) return rawget(self, "_kind") or "Filter" end }
+    local function newFilter(kind, data)
+        local f = { _kind = kind }
+        if data then for k, v in pairs(data) do f[k] = v end end
+        return setmetatable(f, FilterMT)
+    end
+    local function needInt(v, fname)
+        if type(v) ~= "number" or math.floor(v) ~= v then error(fname .. " expects an integer", 3) end
+        return v
+    end
+    local function needStr(v, fname)
+        if type(v) ~= "string" then error(fname .. " expects a string", 3) end
+        return v
+    end
+    local function needIndex(idx, fname)
+        needInt(idx, fname)
+        if idx < 1 then error(fname .. " expects an index >= 1", 3) end
+        return idx
+    end
+    local function listCopy(filters, fname)
+        if filters ~= nil and type(filters) ~= "table" then error(fname .. " expects a table of filters", 3) end
+        local list = {}
+        if filters then for i = 1, #filters do list[i] = filters[i] end end
+        return list
+    end
+    local AllFilter = { new = function(filters) return newFilter("AllFilter", { _list = listCopy(filters, "AllFilter.new") }) end }
+    local AnyFilter = { new = function(filters) return newFilter("AnyFilter", { _list = listCopy(filters, "AnyFilter.new") }) end }
+    local ArgCountFilter = { new = function(n) return newFilter("ArgCountFilter", { _count = needInt(n, "ArgCountFilter.new") }) end }
+    local ArgumentFilter = { new = function(idx, val) return newFilter("ArgumentFilter", { _index = needIndex(idx, "ArgumentFilter.new"), _value = val }) end }
+    local CallerFilter = { new = function(invert)
+        if type(invert) ~= "boolean" then error("CallerFilter.new expects a boolean", 2) end
+        return newFilter("CallerFilter", { _invert = invert })
+    end }
+    local InstanceNameFilter = { new = function(idx, name) return newFilter("InstanceNameFilter", { _index = needIndex(idx, "InstanceNameFilter.new"), _name = needStr(name, "InstanceNameFilter.new") }) end }
+    local InstanceTypeFilter = { new = function(idx, cls) return newFilter("InstanceTypeFilter", { _index = needIndex(idx, "InstanceTypeFilter.new"), _class = needStr(cls, "InstanceTypeFilter.new") }) end }
+    local NamecallFilter = { new = function(method) return newFilter("NamecallFilter", { _method = needStr(method, "NamecallFilter.new") }) end }
+    local NotFilter = { new = function(target)
+        if type(target) ~= "function" and not (type(target) == "table" and rawget(target, "_kind") ~= nil) then
+            error("NotFilter.new expects a filter", 2)
+        end
+        return newFilter("NotFilter", { _target = target })
+    end }
+    local TypeFilter = { new = function(idx, typeName) return newFilter("TypeFilter", { _index = needIndex(idx, "TypeFilter.new"), _typeName = needStr(typeName, "TypeFilter.new") }) end }
+    local UserdataTypeFilter = { new = function(idx, ud)
+        if type(ud) ~= "userdata" then error("UserdataTypeFilter.new expects a userdata value", 2) end
+        return newFilter("UserdataTypeFilter", { _index = needIndex(idx, "UserdataTypeFilter.new"), _udType = typeof(ud) })
+    end }
+
+    local evaluateFilter
+    evaluateFilter = function(filter, callerFn, ...)
+        local argc = select("#", ...)
+        if type(filter) == "function" then return filter(...) and true or false end
+        if type(filter) ~= "table" then return false end
+        local kind = rawget(filter, "_kind")
+        if kind == "AllFilter" then
+            local l = rawget(filter, "_list")
+            for i = 1, #l do if not evaluateFilter(l[i], callerFn, ...) then return false end end
+            return true
+        elseif kind == "AnyFilter" then
+            local l = rawget(filter, "_list")
+            for i = 1, #l do if evaluateFilter(l[i], callerFn, ...) then return true end end
+            return false
+        elseif kind == "ArgCountFilter" then
+            return argc == rawget(filter, "_count")
+        elseif kind == "ArgumentFilter" then
+            local idx = rawget(filter, "_index")
+            if idx > argc then return false end
+            return select(idx, ...) == rawget(filter, "_value")
+        elseif kind == "CallerFilter" then
+            local mine = callerFn ~= nil and isexecutorclosure(callerFn) and true or false
+            if rawget(filter, "_invert") then return not mine end
+            return mine
+        elseif kind == "InstanceNameFilter" then
+            local idx = rawget(filter, "_index")
+            if idx > argc then return false end
+            local a = select(idx, ...)
+            return typeof(a) == "Instance" and a.Name == rawget(filter, "_name")
+        elseif kind == "InstanceTypeFilter" then
+            local idx = rawget(filter, "_index")
+            if idx > argc then return false end
+            local a = select(idx, ...)
+            if typeof(a) ~= "Instance" then return false end
+            local ok, res = pcall(function() return a:IsA(rawget(filter, "_class")) end)
+            return ok and res == true
+        elseif kind == "NamecallFilter" then
+            if type(getnamecallmethod) ~= "function" then return false end
+            return getnamecallmethod() == rawget(filter, "_method")
+        elseif kind == "NotFilter" then
+            return not evaluateFilter(rawget(filter, "_target"), callerFn, ...)
+        elseif kind == "TypeFilter" then
+            local idx = rawget(filter, "_index")
+            if idx > argc then return false end
+            return type(select(idx, ...)) == rawget(filter, "_typeName")
+        elseif kind == "UserdataTypeFilter" then
+            local idx = rawget(filter, "_index")
+            if idx > argc then return false end
+            local a = select(idx, ...)
+            return type(a) == "userdata" and typeof(a) == rawget(filter, "_udType")
+        end
+        return false
+    end
+    local function getfilter(filter, original, filtered)
+        if type(filter) ~= "function" and not (type(filter) == "table" and rawget(filter, "_kind") ~= nil) then
+            error("getfilter expects a filter", 2)
+        end
+        if type(original) ~= "function" then error("getfilter expects original to be a function", 2) end
+        if type(filtered) ~= "function" then error("getfilter expects filtered to be a function", 2) end
+        return function(...)
+            local callerFn = debug.info(2, "f")
+            if evaluateFilter(filter, callerFn, ...) then return filtered(...) end
+            return original(...)
+        end
+    end
+
+    genv.Duration = Duration
+    genv.Stopwatch = Stopwatch
+    genv.Timer = Timer
+    genv.AllFilter = AllFilter
+    genv.AnyFilter = AnyFilter
+    genv.ArgCountFilter = ArgCountFilter
+    genv.ArgumentFilter = ArgumentFilter
+    genv.CallerFilter = CallerFilter
+    genv.InstanceNameFilter = InstanceNameFilter
+    genv.InstanceTypeFilter = InstanceTypeFilter
+    genv.NamecallFilter = NamecallFilter
+    genv.NotFilter = NotFilter
+    genv.TypeFilter = TypeFilter
+    genv.UserdataTypeFilter = UserdataTypeFilter
+    genv.getfilter = getfilter
+    genv.get_filter = getfilter
 end
 )LUA";
 
@@ -1211,17 +2048,21 @@ pcall(task.defer, function()
         if __client_focused and __client_focused() then
             return orig.mousescroll(delta)
         end
+        -- VirtualInputManager first while unfocused: its wheel API takes a
+        -- boolean isForwardScroll, not a delta, so passing the numeric delta
+        -- (always truthy) scrolled up for every call. One notch per call.
+        local v = getVim()
+        if v then
+            local x, y = cursor()
+            if pcall(v.SendMouseWheelEvent, v, x, y, delta > 0, game) then
+                unlock()
+                return
+            end
+        end
         if __wheel_os_cycle and __wheel_os_cycle(delta) then
             return
         end
-        -- Last resort: no foreground could be taken, so send the VirtualInputManager
-        -- event (magnitude is lost, but the direction at least reaches the game).
-        local v = getVim()
-        local x, y = cursor()
-        if not v or not pcall(v.SendMouseWheelEvent, v, x, y, delta, game) then
-            return orig.mousescroll(delta)
-        end
-        unlock()
+        return orig.mousescroll(delta)
     end
 
     genv.keypress = function(code)
@@ -1273,10 +2114,13 @@ end)
 end))LUA";
     RegisterSnakeCaseAliases(L);
     LOGF("Environment", "initalizeEnvironment: aliases done");
-    task_scheduler::RequestExecution(inputScript);
-    task_scheduler::RequestExecution(loadedModulesScript);
-    task_scheduler::RequestExecution(signal);
-    task_scheduler::RequestExecution(websocketScript);
-    task_scheduler::RequestExecution(bannerScript);
+    task_scheduler::RequestExecutionSync(inputScript);
+    task_scheduler::RequestExecutionSync(loadedModulesScript);
+    task_scheduler::RequestExecutionSync(signal);
+    task_scheduler::RequestExecutionSync(websocketScript);
+    task_scheduler::RequestExecutionSync(timeFilterScript);
+    task_scheduler::RequestExecutionSync(jsonScript);
+    task_scheduler::RequestExecutionSync(actorEventsScript);
+    task_scheduler::RequestExecutionSync(bannerScript);
     ApplyLuauFlags();
 }

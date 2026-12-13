@@ -11,7 +11,208 @@
 namespace Debug
 {
 
+// ============================================================================
+// ProtoProxy: inactive nested protos as userdata (no clone, no callable body)
+// ============================================================================
+
+struct ProtoProxyData
+{
+    Proto* proto = nullptr;
+    int keepRef = LUA_NOREF; // registry ref keeping whatever owns `proto` alive
+};
+
+static constexpr const char* kProtoProxyMtName = "Orion.ProtoProxy";
+static constexpr const char* kProtoProxyType = "ProtoProxy";
+
+static int32_t proto_instruction_hash(const Proto* p)
+{
+    uint32_t h = 2166136261u; // FNV-1a over raw instruction bytes
+    if (p && p->code && p->sizecode > 0)
+    {
+        const unsigned char* data = reinterpret_cast<const unsigned char*>(p->code);
+        const size_t n = static_cast<size_t>(p->sizecode) * sizeof(Instruction);
+        for (size_t i = 0; i < n; ++i)
+        {
+            h ^= data[i];
+            h *= 16777619u;
+        }
+    }
+    return static_cast<int32_t>(h);
+}
+
+static bool is_proto_proxy(lua_State* L, int idx)
+{
+    if (lua_type(L, idx) != LUA_TUSERDATA)
+        return false;
+    if (!lua_getmetatable(L, idx))
+        return false;
+    lua_getfield(L, LUA_REGISTRYINDEX, kProtoProxyMtName);
+    const bool match = lua_rawequal(L, -1, -2) != 0;
+    lua_pop(L, 2);
+    return match;
+}
+
+static ProtoProxyData* check_proto_proxy(lua_State* L, int idx)
+{
+    return static_cast<ProtoProxyData*>(luaL_checkudata(L, idx, kProtoProxyMtName));
+}
+
+static const char* proto_debug_name(const Proto* p)
+{
+    if (p && p->debugname)
+        return getstr(p->debugname);
+    return "";
+}
+
+static int proto_proxy_index(lua_State* L)
+{
+    ProtoProxyData* ud = check_proto_proxy(L, 1);
+    if (lua_type(L, 2) == LUA_TSTRING)
+    {
+        const char* key = lua_tostring(L, 2);
+        if (key && strcmp(key, "CodeHash") == 0)
+        {
+            lua_pushinteger(L, proto_instruction_hash(ud->proto));
+            return 1;
+        }
+    }
+    lua_pushnil(L);
+    return 1;
+}
+
+static int proto_proxy_call(lua_State*)
+{
+    return 0; // inactive protos run nothing, nested functions don't run
+}
+
+static int proto_proxy_tostring(lua_State* L)
+{
+    lua_pushstring(L, kProtoProxyType);
+    return 1;
+}
+
+static void proto_proxy_dtor(lua_State*, void* userdata)
+{
+    auto* ud = static_cast<ProtoProxyData*>(userdata);
+    // Registry pin is intentionally left in place: removing refs inside GC
+    // teardown would mutate the registry mid-sweep. Bounded debug helper.
+    ud->keepRef = LUA_NOREF;
+}
+
+static void ensure_proto_proxy_mt(lua_State* L)
+{
+    if (luaL_newmetatable(L, kProtoProxyMtName))
+    {
+        lua_pushstring(L, kProtoProxyType);
+        lua_setfield(L, -2, "__type");
+
+        lua_pushcfunction(L, proto_proxy_index, "ProtoProxy.__index");
+        lua_setfield(L, -2, "__index");
+
+        lua_pushcfunction(L, proto_proxy_call, "ProtoProxy.__call");
+        lua_setfield(L, -2, "__call");
+
+        lua_pushcfunction(L, proto_proxy_tostring, "ProtoProxy.__tostring");
+        lua_setfield(L, -2, "__tostring");
+
+        lua_pushstring(L, kProtoProxyType);
+        lua_setfield(L, -2, "__metatable");
+
+        lua_setreadonly(L, -1, true); // shared metatable is immutable
+    }
+    lua_pop(L, 1);
+}
+
+// ownerIdx: absolute stack index of the value that owns `proto`, or 0.
+static void push_proto_proxy(lua_State* L, Proto* proto, int ownerIdx)
+{
+    lua_rawcheckstack(L, 1);
+
+    auto* ud = static_cast<ProtoProxyData*>(lua_newuserdatadtor(L, sizeof(ProtoProxyData), proto_proxy_dtor));
+    ud->proto = proto;
+    ud->keepRef = LUA_NOREF;
+
+    if (ownerIdx != 0)
+    {
+        lua_pushvalue(L, ownerIdx); // ownerIdx refers to the stack before our push
+        ud->keepRef = lua_ref(L, -1);
+        lua_pop(L, 1);
+    }
+
+    ensure_proto_proxy_mt(L); // pushes + pops mt
+    lua_getfield(L, LUA_REGISTRYINDEX, kProtoProxyMtName);
+    lua_setmetatable(L, -2);
+}
+
+// debug.info(proxy, options) -> values in option order (matches db_info forms)
+int push_proto_proxy_info(lua_State* L, int proxyIdx, const char* options)
+{
+    ProtoProxyData* ud = check_proto_proxy(L, proxyIdx);
+    Proto* p = ud->proto;
+
+    const char* it = options ? options : "";
+    bool occurs[26] = {};
+    int results = 0;
+
+    for (; *it; ++it)
+    {
+        const unsigned char c = static_cast<unsigned char>(*it);
+        if (unsigned(c - 'a') < 26)
+        {
+            if (occurs[c - 'a'])
+                luaL_argerror(L, 2, "duplicate option");
+            occurs[c - 'a'] = true;
+        }
+
+        switch (*it)
+        {
+        case 's':
+        {
+            const char* source = p && p->source ? getstr(p->source) : "";
+            if (source[0] == '@' || source[0] == '=')
+                source++;
+            lua_pushstring(L, source);
+            results++;
+            break;
+        }
+        case 'l':
+            lua_pushinteger(L, p ? p->linedefined : -1);
+            results++;
+            break;
+        case 'n':
+            lua_pushstring(L, proto_debug_name(p));
+            results++;
+            break;
+        case 'f':
+            lua_pushvalue(L, proxyIdx); // identity for inactive protos
+            results++;
+            break;
+        case 'a':
+            lua_pushinteger(L, p ? p->numparams : 0);
+            lua_pushboolean(L, p ? p->is_vararg != 0 : false);
+            results += 2;
+            break;
+        default:
+            luaL_argerror(L, 2, "invalid option");
+        }
+    }
+    return results;
+}
+
+bool debug_is_proto_proxy(lua_State* L, int idx)
+{
+    return is_proto_proxy(L, idx);
+}
+
+Proto* debug_proto_proxy_proto(lua_State* L, int idx)
+{
+    if (!is_proto_proxy(L, idx))
+        return nullptr;
+    return check_proto_proxy(L, idx)->proto;
+}
+
 static Closure* header_get_function(lua_State* L, bool allowCclosure = false, bool popcl = true)
+
 {
     luaL_checkany(L, 1);
     if (!(lua_isfunction(L, 1) || lua_isnumber(L, 1)))
@@ -38,13 +239,20 @@ static Closure* header_get_function(lua_State* L, bool allowCclosure = false, bo
     }
     if (!lua_isfunction(L, -1))
         luaL_argerror(L, 1, ("level does not point to a function"));
-    if (lua_iscfunction(L, -1) && !allowCclosure)
-        luaL_argerror(L, 1, ("level points to c function"));
-    if (!allowCclosure && lua_iscfunction(L, -1))
-    {
-        luaL_argerror(L, 1, ("luau function expected"));
-    }
     auto function = clvalue(luaA_toobject(L, -1));
+    // A loadstring wrapper is a C closure around a Lua chunk; proto queries
+    // on it resolve against the chunk it would call.
+    if (Closure* inner = Closures::loadstring_inner_closure(function))
+    {
+        function = inner;
+        if (!popcl)
+        {
+            Closures::push_closure(L, inner);
+            lua_remove(L, -2);
+        }
+    }
+    if (function->isC && !allowCclosure)
+        luaL_argerror(L, 1, ("level points to c function"));
     if (popcl)
         lua_pop(L, 1);
     return function;
@@ -69,76 +277,6 @@ static const char* aux_upvalue_2(Closure* f, int n, TValue** val)
             return ("");
         return getstr(p->upvalues[n - 1]);
     }
-}
-static Proto* clone_proto(lua_State* L, Proto* proto)
-{
-    Proto* clone = luaF_newproto(L);
-    clone->sizek = proto->sizek;
-    clone->k = luaM_newarray(L, proto->sizek, TValue, proto->memcat);
-    for (int i = 0; i < proto->sizek; ++i)
-        setobj2n(L, &clone->k[i], &proto->k[i]);
-    clone->sizelineinfo = proto->sizelineinfo;
-    if (proto->sizelineinfo > 0)
-    {
-        clone->lineinfo = luaM_newarray(L, proto->sizelineinfo, uint8_t, proto->memcat);
-        for (int i = 0; i < proto->sizelineinfo; ++i)
-            clone->lineinfo[i] = proto->lineinfo[i];
-    }
-    else
-    {
-        clone->lineinfo = NULL;
-    }
-    clone->locvars = luaM_newarray(L, proto->sizelocvars, LocVar, proto->memcat);
-    for (int i = 0; i < proto->sizelocvars; ++i)
-    {
-        const auto varname = getstr(proto->locvars[i].varname);
-        const auto varname_size = strlen(varname);
-        clone->locvars[i].varname = luaS_newlstr(L, varname, varname_size);
-        clone->locvars[i].endpc = proto->locvars[i].endpc;
-        clone->locvars[i].reg = proto->locvars[i].reg;
-        clone->locvars[i].startpc = proto->locvars[i].startpc;
-    }
-    clone->nups = proto->nups;
-    clone->sizeupvalues = proto->sizeupvalues;
-    clone->sizelineinfo = proto->sizelineinfo;
-    clone->linegaplog2 = proto->linegaplog2;
-    clone->sizelocvars = proto->sizelocvars;
-    clone->linedefined = proto->linedefined;
-    if (proto->debugname)
-    {
-        const auto debugname = getstr(proto->debugname);
-        const auto debugname_size = strlen(debugname);
-        clone->debugname = luaS_newlstr(L, debugname, debugname_size);
-    }
-    if (proto->source)
-    {
-        const auto source = getstr(proto->source);
-        const auto source_size = strlen(source);
-        clone->source = luaS_newlstr(L, source, source_size);
-    }
-    clone->numparams = proto->numparams;
-    clone->is_vararg = proto->is_vararg;
-    clone->maxstacksize = proto->maxstacksize;
-    clone->bytecodeid = proto->bytecodeid;
-    std::string bytecode = Execution::CompileScript(std::string(("return")));
-    luau_load(L, ("@cloneproto"), bytecode.c_str(), bytecode.size(), 0);
-    Closure* cl = clvalue(luaA_toobject(L, -1));
-    clone->sizecode = cl->l.p->sizecode;
-    clone->code = luaM_newarray(L, clone->sizecode, Instruction, proto->memcat);
-    for (int i = 0; i < cl->l.p->sizecode; i++)
-    {
-        clone->code[i] = cl->l.p->code[i];
-    }
-    lua_pop(L, 1);
-    clone->codeentry = clone->code;
-    clone->debuginsn = 0;
-    clone->sizep = proto->sizep;
-    clone->p = luaM_newarray(L, proto->sizep, Proto*, proto->memcat);
-    for (int i = 0; i < proto->sizep; ++i)
-    {
-        clone->p[i] = clone_proto(L, proto->p[i]);
-    }
-    return clone;
 }
 const char* get_upvalue_helper(lua_State* L, Closure* cl, int idx, TValue** val)
 {
@@ -331,8 +469,18 @@ int debug_setupvalue(lua_State* L)
 }
 int debug_getconstants(lua_State* L)
 {
-    const auto Func = header_get_function(L);
-    const auto p = (Proto*)Func->l.p;
+    Proto* p = nullptr;
+    if (is_proto_proxy(L, 1))
+    {
+        p = check_proto_proxy(L, 1)->proto;
+    }
+    else
+    {
+        const auto Func = header_get_function(L);
+        p = Func ? (Proto*)Func->l.p : nullptr;
+    }
+    if (!p)
+        luaL_argerror(L, 1, ("function has no constants"));
     lua_createtable(L, p->sizek, 0);
     for (int i = 0; i < p->sizek; i++)
     {
@@ -353,11 +501,21 @@ int debug_getconstants(lua_State* L)
 int debug_getconstant(lua_State* L)
 {
     const auto idx = luaL_checkinteger(L, 2);
-    const auto Func = header_get_function(L);
-    if (Func->isC)
+    Proto* p = nullptr;
+    if (is_proto_proxy(L, 1))
+    {
+        p = check_proto_proxy(L, 1)->proto;
+    }
+    else
+    {
+        const auto Func = header_get_function(L);
+        if (Func && Func->isC)
+            luaL_argerror(L, 1, ("function has no constants"));
+        p = Func ? (Proto*)Func->l.p : nullptr;
+    }
+    if (!p)
         luaL_argerror(L, 1, ("function has no constants"));
-    const auto p = (Proto*)Func->l.p;
-    if (!p || idx < 1)
+    if (idx < 1)
         luaL_argerror(L, 2, ("index out of range"));
     // A function without a constant table yields nil for every positive
     // index (CET expects this for empty functions). Out-of-range indexes on
@@ -383,14 +541,23 @@ int debug_getconstant(lua_State* L)
 int debug_setconstant(lua_State* L)
 {
     luaL_checkany(L, 3);
-    const auto Func = header_get_function(L);
     const auto idx = luaL_checkinteger(L, 2);
+
+    Proto* p = nullptr;
+    if (is_proto_proxy(L, 1))
+    {
+        p = check_proto_proxy(L, 1)->proto;
+    }
+    else
+    {
+        const auto Func = header_get_function(L);
+        if (Func && Func->isC)
+            luaL_argerror(L, 1, ("function has no constants"));
+        p = Func ? (Proto*)Func->l.p : nullptr;
+    }
 
     // A C closure has no Proto; l.p overlaps its function pointer. Reading
     // sizek from that union is how CET's debug.setconstant probe crashes.
-    if (Func->isC)
-        luaL_argerror(L, 1, ("function has no constants"));
-    const auto p = (Proto*)Func->l.p;
     if (!p || p->sizek <= 0)
     {
         luaL_argerror(L, 1, ("function has no constants"));
@@ -415,23 +582,36 @@ int debug_setconstant(lua_State* L)
 }
 int debug_getprotos(lua_State* L)
 {
-    Closure* Func = header_get_function(L);
     bool active = !lua_isnoneornil(L, 2) ? (lua_toboolean(L, 2) != 0) : false;
-    Proto* p = (Proto*)Func->l.p;
+    Proto* p = nullptr;
+    Closure* Func = nullptr;
+
+    if (is_proto_proxy(L, 1))
+    {
+        p = check_proto_proxy(L, 1)->proto;
+    }
+    else
+    {
+        Func = header_get_function(L);
+        if (Func && Func->isC)
+            luaL_argerror(L, 1, ("Lua function expected"));
+        p = Func ? (Proto*)Func->l.p : nullptr;
+    }
+    if (!p)
+        luaL_argerror(L, 1, ("invalid Lua function"));
+
+    const int ownerIdx = 1; // absolute slot holding the owning function/proxy
+
     lua_createtable(L, p->sizep, 0);
     if (!active)
     {
         for (int i = 0; i < p->sizep; i++)
         {
             Proto* proto = p->p[i];
-            Proto* cloned = clone_proto(L, proto);
-            if (cloned)
-                Closures::ClonedProtoOrigins[cloned] = proto;
-            Closure* pcl = luaF_newLclosure(L, proto->nups, Func->env, cloned ? cloned : proto);
-            luaC_threadbarrier(L);
-            setclvalue(L, L->top, pcl);
-            L->top++;
-            lua_rawseti(L, -2, i + 1);
+            if (!proto)
+                continue;
+            push_proto_proxy(L, proto, ownerIdx); // leaves proxy on top
+            lua_rawseti(L, -2, i + 1);           // table key stays i+1 slot; proxy popped
         }
     }
     else
@@ -439,7 +619,9 @@ int debug_getprotos(lua_State* L)
         for (int i = 0; i < p->sizep; i++)
         {
             Proto* proto = p->p[i];
-            Closure* pcl = luaF_newLclosure(L, proto->nups, Func->env, proto);
+            if (!proto)
+                continue;
+            Closure* pcl = luaF_newLclosure(L, proto->nups, Func ? Func->env : L->gt, proto);
             luaC_threadbarrier(L);
             setclvalue(L, L->top, pcl);
             L->top++;
@@ -454,11 +636,21 @@ int debug_getproto(lua_State* L)
     const int index = static_cast<int>(luaL_checkinteger(L, 2));
     const bool active = luaL_optboolean(L, 3, false);
     Closure* parentClosure = nullptr;
-    if (lua_isfunction(L, 1))
+    Proto* parentProto = nullptr;
+    int ownerIdx = 1; // stack slot holding the owning function/proxy, for pinning
+    int pushedFnIdx = 0;
+
+    if (is_proto_proxy(L, 1))
+    {
+        ProtoProxyData* ud = check_proto_proxy(L, 1);
+        parentProto = ud->proto;
+    }
+    else if (lua_isfunction(L, 1))
     {
         parentClosure = clvalue(luaA_toobject(L, 1));
         if (!parentClosure || parentClosure->isC)
             luaL_argerror(L, 1, ("Lua function expected"));
+        parentProto = parentClosure->l.p;
     }
     else if (lua_isnumber(L, 1))
     {
@@ -478,35 +670,34 @@ int debug_getproto(lua_State* L)
             lua_pop(L, 1);
             luaL_argerror(L, 1, ("Lua function expected"));
         }
+        pushedFnIdx = lua_gettop(L); // lua_getinfo pushed the function
         parentClosure = clvalue(luaA_toobject(L, -1));
-        lua_pop(L, 1);
+        parentProto = parentClosure ? parentClosure->l.p : nullptr;
+        ownerIdx = pushedFnIdx;
     }
     else
     {
         luaL_argerror(L, 1, ("function or stack level expected"));
     }
-    if (!parentClosure || parentClosure->isC || !parentClosure->l.p)
+    if (!parentProto)
         luaL_argerror(L, 1, ("invalid Lua function"));
-    Proto* parentProto = parentClosure->l.p;
     if (index < 1 || index > parentProto->sizep || !parentProto->p)
         luaL_argerror(L, 2, ("index out of bounds"));
     Proto* wantedProto = parentProto->p[index - 1];
     if (!wantedProto)
         luaL_argerror(L, 2, ("proto is unavailable"));
+
     if (!active)
     {
-        Proto* clonedProto = clone_proto(L, wantedProto);
-        if (!clonedProto)
-            luaL_error(L, ("failed to clone proto"));
-        Closures::ClonedProtoOrigins[clonedProto] = wantedProto;
-        luaD_checkstack(L, 1);
-        Closure* result = luaF_newLclosure(L, parentClosure->nupvalues, L->gt, clonedProto);
-        if (!result)
-            luaL_error(L, ("failed to create proto closure"));
-        setclvalue(L, L->top, result);
-        incr_top(L);
-        luaC_threadbarrier(L);
+        push_proto_proxy(L, wantedProto, ownerIdx);
+        if (pushedFnIdx)
+            lua_remove(L, pushedFnIdx); // proxy keeps its own registry pin
         return 1;
+    }
+
+    if (pushedFnIdx)
+    {
+        lua_pop(L, 1); // only needed for pinning; active scan re-roots protos
     }
     lua_newtable(L);
     const int outputTable = lua_gettop(L);
@@ -804,6 +995,41 @@ int debug_setstack(lua_State* L)
 int debug_getinfo(lua_State* L)
 {
     luaL_checkany(L, 1);
+
+    if (is_proto_proxy(L, 1))
+    {
+        ProtoProxyData* ud = check_proto_proxy(L, 1);
+        Proto* p = ud->proto;
+        lua_newtable(L);
+
+        const char* rawSource = p && p->source ? getstr(p->source) : "";
+        if (rawSource[0] == '@' || rawSource[0] == '=')
+            rawSource++;
+        lua_pushstring(L, rawSource);
+        lua_setfield(L, -2, ("source"));
+        char shortSrc[64];
+        strncpy_s(shortSrc, rawSource, _TRUNCATE);
+        lua_pushstring(L, shortSrc);
+        lua_setfield(L, -2, ("short_src"));
+        lua_pushstring(L, ("Lua"));
+        lua_setfield(L, -2, ("what"));
+        lua_pushinteger(L, p ? p->linedefined : -1);
+        lua_setfield(L, -2, ("linedefined"));
+        lua_pushinteger(L, -1);
+        lua_setfield(L, -2, ("currentline"));
+        lua_pushinteger(L, p ? p->nups : 0);
+        lua_setfield(L, -2, ("nups"));
+        lua_pushinteger(L, p ? p->numparams : 0);
+        lua_setfield(L, -2, ("numparams"));
+        lua_pushinteger(L, p && p->is_vararg ? 1 : 0);
+        lua_setfield(L, -2, ("is_vararg"));
+        lua_pushstring(L, proto_debug_name(p));
+        lua_setfield(L, -2, ("name"));
+        lua_pushvalue(L, 1);
+        lua_setfield(L, -2, ("func"));
+        return 1;
+    }
+
     if (!(lua_isfunction(L, 1) || lua_isnumber(L, 1)))
     {
         luaL_argerror(L, 1, ("function or number"));
@@ -822,6 +1048,25 @@ int debug_getinfo(lua_State* L)
     if (!lua_getinfo(L, level, desc, &ar))
     {
         luaL_argerror(L, 1, ("invalid level"));
+    }
+    // A loadstring wrapper reports as a C closure; recompute against the
+    // inner chunk so source/what/name describe the chunk, then restore the
+    // wrapper as the pushed function.
+    if (lua_isfunction(L, 1))
+    {
+        Closure* fnArg = clvalue(index2addr(L, 1));
+        if (Closure* inner = Closures::loadstring_inner_closure(fnArg))
+        {
+            lua_pop(L, 1);
+            Closures::push_closure(L, inner);
+            lua_Debug innerAr;
+            if (lua_getinfo(L, -1, desc, &innerAr))
+            {
+                ar = innerAr;
+                lua_pop(L, 1);
+            }
+            Closures::push_closure(L, fnArg);
+        }
     }
     if (!lua_isfunction(L, -1))
     {
@@ -1107,6 +1352,25 @@ static int debug_setsafeenv(lua_State* L)
     luaL_argerror(L, 1, "expected table, function, thread, or nil");
     return 0;
 }
+int debug_getmetatable(lua_State* L)
+{
+    luaL_checkany(L, 1);
+    if (!lua_getmetatable(L, 1))
+        lua_pushnil(L);
+    return 1;
+}
+
+int debug_setmetatable(lua_State* L)
+{
+    luaL_checkany(L, 1);
+    if (!lua_isnil(L, 2))
+        luaL_checktype(L, 2, LUA_TTABLE);
+    lua_settop(L, 2);
+    lua_setmetatable(L, 1);
+    lua_pushvalue(L, 1);
+    return 1;
+}
+
 void register_lib(lua_State* L)
 {
     funcnameinc = 0;
@@ -1136,6 +1400,8 @@ void debug_library::initialize(lua_State* L)
     }
     lua_pop(L, 1);
     lua_setreadonly(L, -1, false);
+    Environment->make_table_function(L, ("getmetatable"), Debug::debug_getmetatable, Debug::funcnameinc++);
+    Environment->make_table_function(L, ("setmetatable"), Debug::debug_setmetatable, Debug::funcnameinc++);
     Environment->make_table_function(L, "getproto", Debug::debug_getproto, Debug::funcnameinc++);
     Environment->make_table_function(L, ("getprotos"), Debug::debug_getprotos, Debug::funcnameinc++);
     Environment->make_table_function(L, ("getstack"), Debug::debug_getstack, Debug::funcnameinc++);

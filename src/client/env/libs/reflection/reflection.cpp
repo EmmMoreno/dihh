@@ -9,6 +9,9 @@
 
 #include <lgc.h>
 #include <lmem.h>
+#include <lobject.h>
+
+#include <atomic>
 
 namespace Reflection
 {
@@ -137,6 +140,9 @@ const char* get_property_name(uintptr_t prop)
         }
     }
 
+    // Some descriptor layouts keep the name only at +0x68 (verified:
+    // removing this source breaks real properties like Transparency in
+    // debUNC, so it stays despite sharing the Instance::Name offset).
     if (can_read(prop + Offsets::Instance::Name, sizeof(uintptr_t)))
     {
         uintptr_t namePtr = seh_read_ptr(prop + Offsets::Instance::Name);
@@ -373,7 +379,10 @@ void TrackCallbackValue(lua_State* L, int instanceIndex, int propertyIndex, int 
     lua_pushvalue(L, valueIndex);
     const int functionRef = lua_ref(L, -1);
     lua_pop(L, 1);
-    callback_values[instance][property] = {functionRef, Shared::StateGeneration.load()};
+    lua_pushthread(L);
+    const int threadRef = lua_ref(L, -1);
+    lua_pop(L, 1);
+    callback_values[instance][property] = {functionRef, Shared::StateGeneration.load(), threadRef};
 }
 
 void ClearTrackedCallback(lua_State* L, int instanceIndex, int propertyIndex)
@@ -462,6 +471,9 @@ bool resolve_property(lua_State* L, std::uintptr_t& out_instance, std::uintptr_t
                             read_value(classDescriptor + PropertyTableOffset, propertyTable) && propertyTable &&
                             read_value(classDescriptor + BucketMaskOffset, bucketMask))
                         {
+                            // FindBucket's index is not bounded by mapMask
+                            // (the engine wraps it), so bounding it here
+                            // rejects real properties such as Part.size_xml.
                             std::uint32_t mappedIndex = 0;
                             if (read_value(bucketIndices +
                                                static_cast<std::uintptr_t>(lookup.index) * sizeof(std::uint32_t),
@@ -669,6 +681,44 @@ int get_property_type(uintptr_t prop)
     return type;
 }
 
+namespace
+{
+struct MainImageRange
+{
+    uintptr_t base = 0;
+    uintptr_t end = 0;
+};
+
+// Main executable range from its own PE header (SizeOfImage), cached once.
+// Avoids a Psapi dependency: GetModuleHandleW is in kernel32, already linked.
+const MainImageRange& main_image_range()
+{
+    static const MainImageRange range = []() -> MainImageRange {
+        HMODULE module = GetModuleHandleW(nullptr);
+        if (!module)
+            return {};
+        const uintptr_t base = reinterpret_cast<uintptr_t>(module);
+        IMAGE_DOS_HEADER dos{};
+        if (!read_value(base, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 ||
+            dos.e_lfanew > 0x100000)
+            return {};
+        IMAGE_NT_HEADERS64 nt{};
+        if (!read_value(base + static_cast<uintptr_t>(dos.e_lfanew), nt) ||
+            nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+            nt.OptionalHeader.SizeOfImage == 0)
+            return {};
+        return {base, base + nt.OptionalHeader.SizeOfImage};
+    }();
+    return range;
+}
+
+bool address_in_main_image(uintptr_t addr) noexcept
+{
+    const MainImageRange& range = main_image_range();
+    return range.base != 0 && addr >= range.base && addr < range.end;
+}
+} // namespace
+
 uintptr_t get_property_getter(uintptr_t prop)
 {
     uintptr_t get_set_impl = seh_read_ptr(prop + ClientOffsets::Property::GetSet);
@@ -679,7 +729,10 @@ uintptr_t get_property_getter(uintptr_t prop)
     if (!get_set_vft || !Checker::CheckPointer(get_set_vft))
         return 0;
 
-    return seh_read_ptr(get_set_vft + ClientOffsets::Property::GetSetVftGetter);
+    const uintptr_t getter_addr = seh_read_ptr(get_set_vft + ClientOffsets::Property::GetSetVftGetter);
+    if (!getter_addr)
+        return 0;
+    return getter_addr;
 }
 
 uintptr_t get_property_setter(uintptr_t prop)
@@ -1455,6 +1508,89 @@ int getcallbackvalue(lua_State* L)
     return 1;
 }
 
+int getcallbackthread(lua_State* L)
+{
+    luaL_checktype(L, 1, LUA_TUSERDATA);
+    luaL_checktype(L, 2, LUA_TSTRING);
+
+    uintptr_t TrackedInstance = 0;
+    void* Userdata = lua_touserdata(L, 1);
+    if (Userdata)
+        read_value(reinterpret_cast<uintptr_t>(Userdata), TrackedInstance);
+
+    const char* PropertyName = lua_tostring(L, 2);
+
+    if (TrackedInstance && PropertyName)
+    {
+        const auto InstanceIt = callback_values.find(TrackedInstance);
+        if (InstanceIt != callback_values.end())
+        {
+            const auto CallbackIt = InstanceIt->second.find(PropertyName);
+            if (CallbackIt != InstanceIt->second.end() &&
+                CallbackIt->second.Generation == Shared::StateGeneration.load() &&
+                CallbackIt->second.ThreadRef != LUA_NOREF)
+            {
+                lua_rawgeti(L, LUA_REGISTRYINDEX, CallbackIt->second.ThreadRef);
+                if (lua_isthread(L, -1))
+                    return 1;
+                lua_pop(L, 1);
+            }
+        }
+    }
+
+    uintptr_t Instance = 0;
+    uintptr_t Descriptor = 0;
+    if (!resolve_property(L, Instance, Descriptor))
+        luaL_argerror(L, 2, ("callback property does not exist"));
+
+    int32_t RelativeOffset = 0;
+    if (!read_value(Descriptor + Offsets::Properties::CallbackOffsetInDescriptor, RelativeOffset) ||
+        RelativeOffset == 0)
+    {
+        luaL_argerror(L, 2, ("property is not a callback"));
+        return 0;
+    }
+
+    uintptr_t Holder =
+        static_cast<std::uintptr_t>(static_cast<std::intptr_t>(Instance) + static_cast<std::intptr_t>(RelativeOffset));
+
+    uintptr_t Owner = 0;
+    uintptr_t Callback = 0;
+    uintptr_t CallbackContext = 0;
+    uintptr_t LiveThreadRef = 0;
+    uintptr_t CallbackThread = 0;
+
+    if (!read_value(Holder + Offsets::Properties::CallbackOwnerOffset, Owner) || !Owner ||
+        !read_value(Owner + ClientOffsets::CallbackChain::CaptureObject, Callback) || !Callback ||
+        !read_value(Callback + ClientOffsets::CallbackChain::CaptureContext, CallbackContext) || !CallbackContext ||
+        !read_value(CallbackContext + ClientOffsets::CallbackChain::ContextLiveRef, LiveThreadRef) || !LiveThreadRef ||
+        !read_value(LiveThreadRef + ClientOffsets::CallbackChain::LiveRefThread, CallbackThread) || !CallbackThread ||
+        !can_read(CallbackThread, 0x40) ||
+        reinterpret_cast<lua_State*>(CallbackThread)->tt != LUA_TTHREAD)
+    {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    setthvalue(L, L->top, reinterpret_cast<lua_State*>(CallbackThread));
+    incr_top(L);
+    return 1;
+}
+
+int geteventmember(lua_State* L)
+{
+    luaL_checktype(L, 1, LUA_TUSERDATA);
+    luaL_checktype(L, 2, LUA_TSTRING);
+    if (strcmp(luaL_typename(L, 1), ("Instance")) != 0)
+        luaL_typeerror(L, 1, ("Instance"));
+
+    const char* eventName = lua_tostring(L, 2);
+    lua_getfield(L, 1, eventName);
+    if (lua_isnil(L, -1) || strcmp(luaL_typename(L, -1), ("RBXScriptSignal")) != 0)
+        luaL_argerror(L, 2, ("member is not an event"));
+    return 1;
+}
+
 int setcallbackvalue(lua_State* L)
 {
 
@@ -1668,6 +1804,12 @@ void register_lib(lua_State* L)
     Environment->make_global(L, ("get_callback_value"), getcallbackvalue, Reflection::funcnameinc++);
     Environment->make_global(L, ("getcallbackmember"), getcallbackvalue, Reflection::funcnameinc++);
     Environment->make_global(L, ("get_callback_member"), getcallbackvalue, Reflection::funcnameinc++);
+
+    Environment->make_global(L, ("getcallbackthread"), getcallbackthread, Reflection::funcnameinc++);
+    Environment->make_global(L, ("get_callback_thread"), getcallbackthread, Reflection::funcnameinc++);
+
+    Environment->make_global(L, ("geteventmember"), geteventmember, Reflection::funcnameinc++);
+    Environment->make_global(L, ("get_event_member"), geteventmember, Reflection::funcnameinc++);
 
     Environment->make_global(L, ("setcallbackvalue"), setcallbackvalue, Reflection::funcnameinc++);
     Environment->make_global(L, ("set_callback_value"), setcallbackvalue, Reflection::funcnameinc++);

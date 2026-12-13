@@ -1208,6 +1208,7 @@ void register_lib(lua_State* L)
     Environment->make_global(L, ("getfilesize"), Filesystem::getfilesize, Filesystem::funcnameinc++);
     Environment->make_global(L, ("loadfile"), Filesystem::loadfile, Filesystem::funcnameinc++);
     Environment->make_global(L, ("dofile"), Filesystem::dofile, Filesystem::funcnameinc++);
+    Environment->make_global(L, ("runfile"), Filesystem::dofile, Filesystem::funcnameinc++);
     Environment->make_global(L, ("getcustomasset"), Filesystem::getcustomasset, Filesystem::funcnameinc++);
     Environment->make_global(L, ("writecustomasset"), Filesystem::writecustomasset, Filesystem::funcnameinc++);
     Environment->make_global(L, ("__fs_dir_snapshot"), fs_dir_snapshot, Filesystem::funcnameinc++);

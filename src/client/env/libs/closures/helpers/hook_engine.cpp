@@ -1,6 +1,7 @@
 #include "client/env/env.hpp"
 #include "client/env/hooks/hooks.hpp"
 #include "client/env/libs/closures/closures.hpp"
+#include "client/env/libs/debug/Debug.hpp"
 #include "client/env/libs/signals/signals.hpp"
 #include "client/env/yielding/yielding.hpp"
 #include "core/diagnostics/log.hpp"
@@ -237,7 +238,7 @@ int FrameHiddenFilter(lua_State* L, int level)
         return 0;
 
     TValue* func = (L->ci - level)->func;
-    if (!ttisfunction(func))
+    if (!func || !ttisfunction(func))
         return 0;
 
     return HiddenClosures.contains(clvalue(func)) ? 1 : 0;
@@ -360,8 +361,9 @@ bool RestoreNamecallAtom(lua_State* L)
     const int depth = int(L->ci - L->base_ci);
     for (auto it = frames.begin(); it != frames.end();)
     {
-        const bool active = it->Depth > 0 && it->Depth <= depth && ttisfunction((L->base_ci + it->Depth)->func) &&
-                            clvalue((L->base_ci + it->Depth)->func) == it->Target;
+        CallInfo* frame = (it->Depth > 0 && it->Depth <= depth) ? (L->base_ci + it->Depth) : nullptr;
+        const bool active =
+            frame && frame->func && ttisfunction(frame->func) && clvalue(frame->func) == it->Target;
         if (!active)
         {
             ReleaseNamecallFrame(L, *it);
@@ -1620,6 +1622,116 @@ inline int FinishLoadstring(lua_State* L, const std::string& Bytecode, const cha
     return 1;
 }
 
+int LoadstringDispatchContinuation(lua_State* L, int)
+{
+    return lua_gettop(L);
+}
+
+bool FirstArgIsRawStack(lua_State* L)
+{
+    if (lua_type(L, 1) != LUA_TFUNCTION)
+        return false;
+
+    if (lua_tocfunction(L, 1) == Debug::debug_getstack)
+        return true;
+
+    lua_getfield(L, LUA_GLOBALSINDEX, ("getstack"));
+    bool matches = lua_rawequal(L, -1, 1) != 0;
+    lua_pop(L, 1);
+    if (matches)
+        return true;
+
+    lua_getfield(L, LUA_GLOBALSINDEX, ("debug"));
+    if (lua_istable(L, -1))
+    {
+        lua_getfield(L, -1, ("getstack"));
+        matches = lua_rawequal(L, -1, 1) != 0;
+        lua_pop(L, 1);
+    }
+    lua_pop(L, 1);
+    return matches;
+}
+
+void LoadstringRawRefDtor(lua_State* L, void* data)
+{
+    int* ref = static_cast<int*>(data);
+    if (ref && *ref != LUA_NOREF)
+    {
+        lua_unref(L, *ref);
+        *ref = LUA_NOREF;
+    }
+}
+
+int LoadstringDispatch(lua_State* L);
+
+int PushLoadstringWrapper(lua_State* L, const std::string& Source, const std::string& ChunkName, const std::string& Bytecode)
+{
+    lua_pushlstring(L, Source.data(), Source.size());
+    lua_pushlstring(L, ChunkName.data(), ChunkName.size());
+
+    if (FinishLoadstring(L, Bytecode, ChunkName.c_str()) == 2)
+    {
+        lua_remove(L, -4); // source
+        lua_remove(L, -3); // chunk name
+        return 2;
+    }
+
+    int* rawRef = static_cast<int*>(lua_newuserdatadtor(L, sizeof(int), LoadstringRawRefDtor));
+    *rawRef = LUA_NOREF;
+
+    lua_pushcclosurek(L, LoadstringDispatch, ("loadstring"), 4, LoadstringDispatchContinuation);
+    return 1;
+}
+
+int LoadstringDispatch(lua_State* L)
+{
+    const int argc = lua_gettop(L);
+    const bool useRawStack = FirstArgIsRawStack(L);
+    int* rawRefSlot = static_cast<int*>(lua_touserdata(L, lua_upvalueindex(4)));
+
+    if (useRawStack && rawRefSlot && *rawRefSlot == LUA_NOREF)
+    {
+        size_t sourceLen = 0;
+        const char* rawSource = lua_tolstring(L, lua_upvalueindex(1), &sourceLen);
+        std::string Source(rawSource ? rawSource : "", rawSource ? sourceLen : 0);
+        const char* rawChunkName = lua_tostring(L, lua_upvalueindex(2));
+        std::string ChunkName(rawChunkName ? rawChunkName : ("@Script"));
+
+        std::string RawBytecode = Execution::CompileScript(Source, 0);
+        int pushed = FinishLoadstring(L, RawBytecode, ChunkName.c_str());
+        if (pushed == 2)
+        {
+            const char* error = lua_tostring(L, -1);
+            luaL_error(L, ("%s"), error ? error : ("raw-stack loadstring failed"));
+            return 0;
+        }
+
+        *rawRefSlot = lua_ref(L, -1);
+        lua_pop(L, 1);
+    }
+
+    lua_rawcheckstack(L, 1);
+    if (useRawStack && rawRefSlot && *rawRefSlot != LUA_NOREF)
+        lua_getref(L, *rawRefSlot);
+    else
+        lua_pushvalue(L, lua_upvalueindex(3));
+
+    lua_insert(L, 1);
+    return lua_callyieldable(L, argc, LUA_MULTRET);
+}
+
+Closure* loadstring_inner_closure(Closure* fn)
+{
+    if (!fn || !fn->isC || fn->c.f != LoadstringDispatch)
+        return nullptr;
+
+    TValue* inner = &fn->c.upvals[2];
+    if (!ttisfunction(inner))
+        return nullptr;
+
+    return clvalue(inner);
+}
+
 int loadstring(lua_State* L)
 {
     size_t sourceLen = 0;
@@ -1631,22 +1743,22 @@ int loadstring(lua_State* L)
 
     std::string CachedBytecode;
     if (Execution::TryGetCachedBytecode(Source, CachedBytecode))
-        return FinishLoadstring(L, CachedBytecode, ChunkName.c_str());
+        return PushLoadstringWrapper(L, Source, ChunkName, CachedBytecode);
 
     if (sourceLen >= 16384 && lua_isyieldable(L))
     {
         return Yielding::YieldExecution(
             L,
-            [Source = std::move(Source), ChunkName = std::move(ChunkName)]() mutable -> std::function<int(lua_State*)>
+            [Source, ChunkName]() mutable -> std::function<int(lua_State*)>
             {
-                std::string Bytecode = Execution::CompileScript(std::move(Source));
-                return [Bytecode = std::move(Bytecode), ChunkName = std::move(ChunkName)](lua_State* L) -> int
-                { return FinishLoadstring(L, Bytecode, ChunkName.c_str()); };
+                std::string Bytecode = Execution::CompileScript(Source);
+                return [Source, ChunkName, Bytecode](lua_State* L) -> int
+                { return PushLoadstringWrapper(L, Source, ChunkName, Bytecode); };
             });
     }
 
-    std::string Bytecode = Execution::CompileScript(std::move(Source));
-    return FinishLoadstring(L, Bytecode, ChunkName.c_str());
+    std::string Bytecode = Execution::CompileScript(Source);
+    return PushLoadstringWrapper(L, Source, ChunkName, Bytecode);
 }
 
 // detection fix: Function Type Conversion
@@ -1663,7 +1775,7 @@ int loadstring(lua_State* L)
 
 static inline int frame_is_hidden_ci(lua_State* L1, CallInfo* ci)
 {
-    if (!ci || !ttisfunction(ci->func))
+    if (!ci || !ci->func || !ttisfunction(ci->func))
         return 0;
     Closure* cl = clvalue(ci->func);
     if (HiddenClosures.contains(cl))
@@ -1757,6 +1869,13 @@ static int debug_info_wrapper(lua_State* L)
     const int top = lua_gettop(L);
     Closure* frameIdentity = nullptr;
 
+    // ProtoProxy: inactive protos answer debug.info directly.
+    if (lua_type(L, 1) == LUA_TUSERDATA && Debug::debug_is_proto_proxy(L, 1))
+    {
+        const char* options = lua_type(L, 2) == LUA_TSTRING ? lua_tostring(L, 2) : "";
+        return Debug::push_proto_proxy_info(L, 1, options);
+    }
+
     int fnIdx = 0;
     if (lua_isfunction(L, 1))
         fnIdx = 1;
@@ -1776,6 +1895,16 @@ static int debug_info_wrapper(lua_State* L)
         // answer exactly like db_info does for an out-of-range value
         if (HiddenClosures.contains(fn))
             return 0;
+
+        // A loadstring wrapper is a C closure around the real chunk; resolve
+        // info against the chunk so source/what/name describe the chunk, and
+        // let frameIdentity restore the wrapper for any function result.
+        if (Closure* inner = loadstring_inner_closure(fn))
+        {
+            frameIdentity = fn;
+            push_closure(L, inner);
+            lua_replace(L, fnIdx);
+        }
 
         auto it = HookRecords.find(fn);
         if (it != HookRecords.end() && it->second.OriginalRef != LUA_NOREF && it->second.OriginalClosure &&
@@ -1822,7 +1951,7 @@ static int debug_info_wrapper(lua_State* L)
                 if (physicalLevel >= 0 && physicalLevel < L1->ci - L1->base_ci)
                 {
                     CallInfo* frame = L1->ci - physicalLevel;
-                    if (ttisfunction(frame->func))
+                    if (frame->func && ttisfunction(frame->func))
                     {
                         Closure* body = clvalue(frame->func);
                         // Calling a metamethod's saved body from its hook is
@@ -1831,7 +1960,7 @@ static int debug_info_wrapper(lua_State* L)
                         // standalone calls to the saved clone keep their identity.
                         for (CallInfo* caller = frame - 1; caller > L1->base_ci; --caller)
                         {
-                            if (!ttisfunction(caller->func))
+                            if (!caller->func || !ttisfunction(caller->func))
                                 continue;
                             Closure* target = clvalue(caller->func);
                             auto record = HookRecords.find(target);
@@ -2345,6 +2474,15 @@ inline int getfenv(lua_State* L)
     else if (lua_iscfunction(L, -1))
     {
         Closure* fn = clvalue(index2addr(L, -1));
+        if (Closure* inner = loadstring_inner_closure(fn))
+        {
+            push_closure(L, inner);
+            lua_getfenv(L, -1);
+            lua_remove(L, -3);
+            lua_remove(L, -2);
+            lua_setsafeenv(L, -1, false);
+            return 1;
+        }
         bool useClosureEnv = fn && (HardenedErrorFrames.contains(fn) || IsInstanceMetamethodFunction(fn->c.f));
         if (!useClosureEnv && fn)
         {
@@ -2381,6 +2519,17 @@ inline int setfenv(lua_State* L)
         lua_insert(L, -2);
         lua_setfenv(L, -2);
         return 0;
+    }
+
+    // A loadstring wrapper is a C closure around a Lua chunk; set the env on
+    // the chunk it calls so the wrapper runs with the new environment.
+    if (lua_isfunction(L, -2))
+    {
+        if (Closure* inner = loadstring_inner_closure(clvalue(index2addr(L, -2))))
+        {
+            push_closure(L, inner);
+            lua_replace(L, -3);
+        }
     }
 
     if (lua_iscfunction(L, -2) || lua_setfenv(L, -2) == 0)
@@ -3107,7 +3256,8 @@ bool IsExecutorClosure(Closure* closure)
     if (!closure->isC)
         return IsExecutorProto(closure->l.p);
 
-    if (closure->c.f == NewCClosureDispatcher || closure->c.f == HookCDispatcher || closure->c.f == HookLuaDispatcher)
+    if (closure->c.f == NewCClosureDispatcher || closure->c.f == HookCDispatcher || closure->c.f == HookLuaDispatcher ||
+        closure->c.f == LoadstringDispatch)
     {
         return true;
     }
@@ -3272,7 +3422,7 @@ int ishiddenstack(lua_State* L)
         }
 
         CallInfo* ci = L->ci - level;
-        if (ci && ttisfunction(ci->func))
+        if (ci && ci->func && ttisfunction(ci->func))
         {
             Closure* cl = clvalue(ci->func);
             lua_pushboolean(L, HiddenClosures.contains(cl) ? 1 : 0);

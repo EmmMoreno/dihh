@@ -9,6 +9,7 @@
 #include "client/env/libs/filesystem/filesystem.hpp"
 #include "client/env/libs/http/http.hpp"
 #include "client/env/libs/input/input.hpp"
+#include "client/env/libs/lua_state_proxy/lua_state_proxy.hpp"
 #include "client/env/libs/instance/instance.hpp"
 #include "client/env/libs/metatable/metatable.hpp"
 #include "client/env/libs/misc/misc.hpp"
@@ -198,6 +199,65 @@ static void inject_isparallel_wrapper(lua_State* thread, lua_State* L)
     task_scheduler::SetProtoCapabilities(clvalue(luaA_toobject(thread, -1))->l.p, &MaxCapabilities);
     lua_resume(thread, L, 0);
     lua_settop(thread, 0);
+}
+
+int getactors(lua_State* L);
+
+// Volt compatibility: current state's Actor instance, or nil in the main game.
+int get_current_actor(lua_State* L)
+{
+    uintptr_t wanted = 0;
+    if (L && L->userdata && !L->userdata->Actor.expired())
+    {
+        auto locked = L->userdata->Actor.lock();
+        wanted = reinterpret_cast<uintptr_t>(locked.get());
+    }
+
+    if (!wanted && L && L->global)
+    {
+        std::lock_guard<std::mutex> lock(g_actorMapMutex);
+        auto it = g_actorPtrByGlobal.find(L->global);
+        if (it != g_actorPtrByGlobal.end())
+            wanted = it->second;
+    }
+
+    if (!wanted)
+    {
+        lua_pushnil(L);
+        return 1;
+    }
+
+    const int top = lua_gettop(L);
+    lua_pushcfunction(L, getactors, ("getactors.internal"));
+    if (lua_pcall(L, 0, 1, 0) != LUA_OK)
+    {
+        lua_settop(L, top);
+        lua_pushnil(L);
+        return 1;
+    }
+
+    const int tableIdx = lua_gettop(L);
+    const int count = static_cast<int>(lua_objlen(L, tableIdx));
+    for (int i = 1; i <= count; ++i)
+    {
+        lua_rawgeti(L, tableIdx, i);
+        if (lua_type(L, -1) == LUA_TUSERDATA && lua_objlen(L, -1) >= sizeof(uintptr_t))
+        {
+            void* payload = lua_touserdata(L, -1);
+            const uintptr_t rawInstance = *reinterpret_cast<const uintptr_t*>(payload);
+            if (rawInstance == wanted)
+            {
+                lua_replace(L, tableIdx); // replace table with matching instance
+                lua_settop(L, tableIdx);
+                return 1;
+            }
+        }
+        lua_pop(L, 1);
+    }
+
+    lua_settop(L, top);
+    lua_pushnil(L);
+    return 1;
 }
 
 int getactors(lua_State* L)
@@ -982,6 +1042,54 @@ int getactorthreads(lua_State* L)
     return 1;
 }
 
+int getdeletedactors(lua_State* L)
+{
+    std::unordered_set<uintptr_t> live;
+    const int top = lua_gettop(L);
+    getactors(L);
+    if (lua_istable(L, -1))
+    {
+        const int count = static_cast<int>(lua_objlen(L, -1));
+        for (int i = 1; i <= count; ++i)
+        {
+            lua_rawgeti(L, -1, i);
+            if (lua_isuserdata(L, -1) && lua_objlen(L, -1) >= sizeof(uintptr_t))
+                live.insert(*reinterpret_cast<const uintptr_t*>(lua_touserdata(L, -1)));
+            lua_pop(L, 1);
+        }
+    }
+    lua_settop(L, top);
+
+    std::vector<std::pair<uintptr_t, lua_State*>> known;
+    {
+        std::lock_guard<std::mutex> lock(g_actorMapMutex);
+        for (const auto& kv : g_actorStateByPtr)
+            known.push_back(kv);
+        for (const auto& kv : g_actorPtrByGlobal)
+        {
+            auto it = g_actorMainThread.find(kv.first);
+            if (it != g_actorMainThread.end())
+                known.emplace_back(kv.second, it->second);
+        }
+    }
+
+    lua_newtable(L);
+    int idx = 0;
+    std::unordered_set<lua_State*> seen;
+    for (const auto& entry : known)
+    {
+        if (live.count(entry.first) || !entry.second || seen.count(entry.second))
+            continue;
+        seen.insert(entry.second);
+        lua_State* state = entry.second;
+        if (!CheckMemory(reinterpret_cast<uintptr_t>(state)) || state->tt != LUA_TTHREAD)
+            continue;
+        LuaStateProxy::PushProxyForState(L, state, true);
+        lua_rawseti(L, -2, ++idx);
+    }
+    return 1;
+}
+
 int getactorfromthread(lua_State* L)
 {
     luaL_checktype(L, 1, LUA_TTHREAD);
@@ -1074,8 +1182,12 @@ int runonthread(lua_State* L)
 void register_lib(lua_State* L)
 {
     Environment->make_global(L, "getactors", Actor::getactors, funcnameinc++);
+    Environment->make_global(L, "get_current_actor", Actor::get_current_actor, funcnameinc++);
+    Environment->make_global(L, "getcurrentactor", Actor::get_current_actor, funcnameinc++);
     Environment->make_global(L, "getactorthreads", Actor::getactorthreads, funcnameinc++);
     Environment->make_global(L, "getactorfromthread", Actor::getactorfromthread, funcnameinc++);
+    Environment->make_global(L, "getdeletedactors", Actor::getdeletedactors, funcnameinc++);
+    Environment->make_global(L, "get_deleted_actors", Actor::getdeletedactors, funcnameinc++);
     Environment->make_global(L, "runonthread", Actor::runonthread, funcnameinc++);
     Environment->make_global(L, "run_on_thread", Actor::runonthread, funcnameinc++);
     Environment->make_global(L, "isparallel", Actor::isparallel, funcnameinc++);
