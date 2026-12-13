@@ -90,31 +90,62 @@ static std::wstring ModuleDirectory()
 
 std::wstring DecompilerPath()
 {
-    static const std::wstring cached = []() -> std::wstring
+    // Only successful lookups are cached: an empty result used to be cached
+    // forever, so installing decompiler.exe after the module had already
+    // probed once left the decompiler permanently "not found" until the next
+    // inject.
+    static std::wstring cached;
+    static std::mutex cacheMutex;
+
+    std::lock_guard<std::mutex> lock(cacheMutex);
+    if (!cached.empty())
+        return cached;
+
+    auto exists = [](const std::wstring& candidate)
+    { return GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES; };
+
+    std::vector<std::wstring> directories;
+    directories.reserve(5);
+
+    const std::wstring moduleDirectory = ModuleDirectory();
+    if (!moduleDirectory.empty())
+        directories.push_back(moduleDirectory);
+
+    wchar_t executable[MAX_PATH] = {};
+    const DWORD executableLength = GetModuleFileNameW(nullptr, executable, MAX_PATH);
+    if (executableLength > 0 && executableLength < MAX_PATH)
     {
-        const std::wstring directory = ModuleDirectory();
-        if (!directory.empty())
+        const std::wstring full(executable, executableLength);
+        const size_t slash = full.find_last_of(L"\\/");
+        if (slash != std::wstring::npos)
+            directories.push_back(full.substr(0, slash));
+    }
+
+    wchar_t appData[MAX_PATH] = {};
+    const DWORD appDataLength = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
+    if (appDataLength > 0 && appDataLength < MAX_PATH)
+    {
+        const std::wstring base(appData, appDataLength);
+        directories.push_back(base + L"\\Orion");
+        directories.push_back(base + L"\\Orion\\workspace");
+    }
+
+    wchar_t localAppData[MAX_PATH] = {};
+    const DWORD localAppDataLength = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
+    if (localAppDataLength > 0 && localAppDataLength < MAX_PATH)
+        directories.push_back(std::wstring(localAppData, localAppDataLength) + L"\\Orion");
+
+    for (const std::wstring& directory : directories)
+    {
+        const std::wstring candidate = directory + L"\\" + kExeName;
+        if (exists(candidate))
         {
-            const std::wstring candidate = directory + L"\\" + kExeName;
-            if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES)
-                return candidate;
+            cached = candidate;
+            return cached;
         }
-        wchar_t executable[MAX_PATH] = {};
-        const DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
-        if (length > 0 && length < MAX_PATH)
-        {
-            std::wstring full(executable, length);
-            const size_t slash = full.find_last_of(L"\\/");
-            if (slash != std::wstring::npos)
-            {
-                const std::wstring candidate = full.substr(0, slash) + L"\\" + kExeName;
-                if (GetFileAttributesW(candidate.c_str()) != INVALID_FILE_ATTRIBUTES)
-                    return candidate;
-            }
-        }
-        return {};
-    }();
-    return cached;
+    }
+
+    return {};
 }
 
 // Create (once) the kill-on-close job. The handle is intentionally never
@@ -1263,7 +1294,7 @@ int decompile(lua_State* L)
                 if (status == 200)
                 {
                     char header[96];
-                    std::snprintf(header, sizeof(header), "-- Paradox: Decompiled in %.1fs\n\n", elapsed);
+                    std::snprintf(header, sizeof(header), "-- Decompiled by Orion in %.1fs\n\n", elapsed);
                     output = std::string(header) + source;
                 }
                 else
@@ -1287,7 +1318,7 @@ int decompile(lua_State* L)
     if (status == 200)
     {
         char header[96];
-        std::snprintf(header, sizeof(header), "-- Paradox: Decompiled in %.1fs\n\n", elapsed);
+        std::snprintf(header, sizeof(header), "-- Decompiled by Orion in %.1fs\n\n", elapsed);
         std::string result = std::string(header) + source;
         lua_pushlstring(L, result.c_str(), result.size());
         return 1;
