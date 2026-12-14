@@ -1462,7 +1462,10 @@ static void serialize_instance(lua_State* L, int instanceIdx, int depth, std::st
             }
             else if (!readError.empty())
             {
-                out.append(indent).append("-- decompile skipped: ").append(escape_string(readError.c_str())).append("\n");
+                out.append(indent)
+                    .append("-- decompile skipped: ")
+                    .append(escape_string(readError.c_str()))
+                    .append("\n");
             }
         }
     }

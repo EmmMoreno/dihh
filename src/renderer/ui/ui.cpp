@@ -17,13 +17,13 @@
 #include <imgui/imgui_internal.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <atomic>
 #include <mutex>
 #include <sstream>
 #include <thread>
@@ -161,7 +161,8 @@ bool module::core::graphics::ui::lua_any_item(int which)
     return g_anyItem[which].load(std::memory_order_relaxed) != 0;
 }
 
-void module::core::graphics::ui::lua_frame_metrics(float& frameHeight, float& frameHeightSpacing, float& textLineSpacing)
+void module::core::graphics::ui::lua_frame_metrics(float& frameHeight, float& frameHeightSpacing,
+                                                   float& textLineSpacing)
 {
     frameHeight = g_frameH.load(std::memory_order_relaxed);
     frameHeightSpacing = g_frameHS.load(std::memory_order_relaxed);
@@ -912,15 +913,15 @@ static void render_instruction(module::core::graphics::ui::ui_instruction_t* ins
     case module::core::graphics::ui::ui_instruction_t::COLOR_EDIT3:
     {
         if (ColorEdit3(inst->text_title.c_str(), inst->color))
-            module::core::graphics::ui::c_ui::fire_callback_color(inst->color_callback, inst->color[0],
-                                                                  inst->color[1], inst->color[2], inst->color[3]);
+            module::core::graphics::ui::c_ui::fire_callback_color(inst->color_callback, inst->color[0], inst->color[1],
+                                                                  inst->color[2], inst->color[3]);
         break;
     }
     case module::core::graphics::ui::ui_instruction_t::COLOR_PICKER3:
     {
         if (ColorPicker3(inst->text_title.c_str(), inst->color))
-            module::core::graphics::ui::c_ui::fire_callback_color(inst->color_callback, inst->color[0],
-                                                                  inst->color[1], inst->color[2], inst->color[3]);
+            module::core::graphics::ui::c_ui::fire_callback_color(inst->color_callback, inst->color[0], inst->color[1],
+                                                                  inst->color[2], inst->color[3]);
         break;
     }
     case module::core::graphics::ui::ui_instruction_t::TREE_NODE_EX:
@@ -1187,8 +1188,7 @@ static void render_instruction(module::core::graphics::ui::ui_instruction_t* ins
     case module::core::graphics::ui::ui_instruction_t::SET_DRAG_PAYLOAD:
     {
         if (!g_dragSourceStack.empty() && g_dragSourceStack.back())
-            SetDragDropPayload(inst->menu_title.c_str(), inst->text_content.data(),
-                               inst->text_content.size());
+            SetDragDropPayload(inst->menu_title.c_str(), inst->text_content.data(), inst->text_content.size());
         break;
     }
     case module::core::graphics::ui::ui_instruction_t::BEGIN_DRAG_TARGET:
@@ -1247,8 +1247,8 @@ static void render_instruction(module::core::graphics::ui::ui_instruction_t* ins
     {
         ImDrawList* dl = GetWindowDrawList();
         const ImU32 col = GetColorU32(ImVec4(inst->color[0], inst->color[1], inst->color[2], inst->color[3]));
-        dl->AddLine(ImVec2(inst->window_pos[0], inst->window_pos[1]),
-                    ImVec2(inst->image_size[0], inst->image_size[1]), col, 1.5f);
+        dl->AddLine(ImVec2(inst->window_pos[0], inst->window_pos[1]), ImVec2(inst->image_size[0], inst->image_size[1]),
+                    col, 1.5f);
         break;
     }
     case module::core::graphics::ui::ui_instruction_t::DRAW_RECT:
@@ -1279,8 +1279,7 @@ static void render_instruction(module::core::graphics::ui::ui_instruction_t* ins
     }
     case module::core::graphics::ui::ui_instruction_t::ACCEPT_DRAG_PAYLOAD:
     {
-        const ImGuiPayload* payload =
-            AcceptDragDropPayload(inst->menu_title.c_str(), inst->table_flags);
+        const ImGuiPayload* payload = AcceptDragDropPayload(inst->menu_title.c_str(), inst->table_flags);
         if (payload && payload->Data && payload->DataSize > 0)
         {
             std::lock_guard<std::mutex> lock(g_popupMutex);
@@ -1394,8 +1393,8 @@ static void render_instruction(module::core::graphics::ui::ui_instruction_t* ins
     case module::core::graphics::ui::ui_instruction_t::PLOT_HISTOGRAM:
     {
         if (!inst->plot_values.empty())
-            PlotHistogram(inst->plot_title.c_str(), inst->plot_values.data(), (int)inst->plot_values.size(), 0,
-                          nullptr, inst->plot_min, inst->plot_max);
+            PlotHistogram(inst->plot_title.c_str(), inst->plot_values.data(), (int)inst->plot_values.size(), 0, nullptr,
+                          inst->plot_min, inst->plot_max);
         break;
     }
     case module::core::graphics::ui::ui_instruction_t::PUSH_FONT:
@@ -1759,8 +1758,7 @@ static void render_instruction(module::core::graphics::ui::ui_instruction_t* ins
     case module::core::graphics::ui::ui_instruction_t::PUSH_STYLE_VAR:
     {
         if (inst->style_var_is_vec)
-            PushStyleVar((ImGuiStyleVar)inst->style_var_index,
-                         ImVec2(inst->style_var_vec[0], inst->style_var_vec[1]));
+            PushStyleVar((ImGuiStyleVar)inst->style_var_index, ImVec2(inst->style_var_vec[0], inst->style_var_vec[1]));
         else
             PushStyleVar((ImGuiStyleVar)inst->style_var_index, inst->style_var_value);
         break;
@@ -1934,9 +1932,8 @@ void module::core::graphics::ui::c_ui::draw_lua_ui()
             if (tabBarOpen && !tabSelected)
                 continue; // content of a tab that is not selected
 
-            const bool isPopupBegin =
-                inst->type == Type::BEGIN_POPUP || inst->type == Type::BEGIN_POPUP_MODAL ||
-                inst->type == Type::BEGIN_POPUP_CONTEXT;
+            const bool isPopupBegin = inst->type == Type::BEGIN_POPUP || inst->type == Type::BEGIN_POPUP_MODAL ||
+                                      inst->type == Type::BEGIN_POPUP_CONTEXT;
             const bool isBlockBegin = isPopupBegin || inst->type == Type::BEGIN_COMBO;
             const bool isBlockEnd = inst->type == Type::END_POPUP || inst->type == Type::END_COMBO;
             if (popupSkip > 0)

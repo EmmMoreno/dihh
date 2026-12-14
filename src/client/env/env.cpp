@@ -133,6 +133,7 @@ void EnvironmentAPI::ResetState()
 #include "client/env/libs/input/input.hpp"
 #include "client/env/libs/instance/instance.hpp"
 #include "client/env/libs/lua_state_proxy/lua_state_proxy.hpp"
+#include "client/env/libs/luaui/luaui.hpp"
 #include "client/env/libs/metatable/metatable.hpp"
 #include "client/env/libs/misc/misc.hpp"
 #include "client/env/libs/oth/oth.hpp"
@@ -143,7 +144,6 @@ void EnvironmentAPI::ResetState()
 #include "client/env/libs/script/script.hpp"
 #include "client/env/libs/signals/signals.hpp"
 #include "client/env/libs/websocket/websocket.hpp"
-#include "client/env/libs/luaui/luaui.hpp"
 
 #define LuaState L
 namespace module::core::environment
