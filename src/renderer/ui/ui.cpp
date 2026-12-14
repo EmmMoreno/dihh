@@ -2,6 +2,7 @@
 
 #include "core/diagnostics/log.hpp"
 #include "core/features/feature_gates.hpp"
+#include "core/emulator/emu_bridge.hpp"
 #include "core/globals.hpp"
 #include "core/module_info.hpp"
 #include "core/scheduler/scheduler.hpp"
@@ -2750,6 +2751,66 @@ void module::core::graphics::ui::c_ui::draw()
                     TextDisabled("Applies next inject / teleport; packet hooks stay off when disabled");
                     Separator();
                     Spacing();
+
+                    // Emulator settings through the module <-> emulator ABI.
+                    // The emulator owns the flag table; this panel only reads
+                    // and writes it, so the two processes never share state.
+                    if (const orion::emu_api::Api* emuApi = EmuBridge::Api())
+                    {
+                        Text("Emulator");
+                        SameLine(content_w - 24.0f * scale);
+                        TextDisabled(emuApi->build ? emuApi->build : "attached");
+                        Separator();
+                        Spacing();
+                        for (uint32_t i = 0; i < emuApi->flag_count; ++i)
+                        {
+                            const orion::emu_api::FlagInfo& flag = emuApi->flags[i];
+                            if (!flag.name)
+                                continue;
+                            const int value = emuApi->flag_get(flag.name);
+                            bool on = value > 0;
+                            PushID(flag.name);
+                            if (Checkbox("##emu_flag", &on))
+                                emuApi->flag_set(flag.name, on ? 1 : 0);
+                            PopID();
+                            SameLine();
+                            Text(flag.name);
+                            if (flag.effect == orion::emu_api::Effect::NextAttach)
+                            {
+                                SameLine();
+                                TextDisabled("(next launch)");
+                            }
+                            if (flag.note && flag.note[0] && IsItemHovered())
+                                SetTooltip(flag.note);
+                        }
+                        if (Button("Open console", ImVec2(110.0f * scale, 26.0f * scale)))
+                            emuApi->console(1);
+                        SameLine();
+                        if (Button("Close console", ImVec2(110.0f * scale, 26.0f * scale)))
+                            emuApi->console(0);
+                        static char hwidProfile[256] = {};
+                        SetNextItemWidth(content_w - 80.0f * scale);
+                        InputTextWithHint("##hwid_profile", "HWID profile", hwidProfile, sizeof(hwidProfile));
+                        SameLine();
+                        if (Button("Apply", ImVec2(72.0f * scale, 26.0f * scale)) && hwidProfile[0])
+                            emuApi->seed_set(hwidProfile);
+                        static char emuStatus[4096] = {};
+                        if (emuApi->status && emuApi->status(emuStatus, sizeof(emuStatus)) > 0)
+                        {
+                            Separator();
+                            TextWrapped(emuStatus);
+                        }
+                        Separator();
+                        Spacing();
+                    }
+                    else
+                    {
+                        Text("Emulator");
+                        SameLine(content_w - 24.0f * scale);
+                        TextDisabled("not attached");
+                        Separator();
+                        Spacing();
+                    }
 
                     bool auto_update = FeatureGates::AutoUpdateEnabled();
                     Text("Auto-update");
