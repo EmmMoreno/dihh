@@ -1,8 +1,8 @@
 #include "renderer/ui/ui.hpp"
 
 #include "core/diagnostics/log.hpp"
-#include "core/features/feature_gates.hpp"
 #include "core/emulator/emu_bridge.hpp"
+#include "core/features/feature_gates.hpp"
 #include "core/globals.hpp"
 #include "core/module_info.hpp"
 #include "core/scheduler/scheduler.hpp"
