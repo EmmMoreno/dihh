@@ -693,11 +693,28 @@ static void PushCommArgs(lua_State* targetL, const std::vector<CommArg>& args)
 
 static void FireSignalViaTaskDefer(lua_State* vmMain, int signalRef, const std::vector<CommArg>& args)
 {
-    if (!vmMain || signalRef == LUA_NOREF || !CheckMemory(reinterpret_cast<uintptr_t>(vmMain)) ||
+    const uintptr_t vmAddr = reinterpret_cast<uintptr_t>(vmMain);
+    if (!vmMain || signalRef == LUA_NOREF || vmAddr < 0x10000 || vmAddr >= 0x00007FFFFFFFFFFFULL ||
         vmMain->tt != LUA_TTHREAD)
         return;
 
     const int mainTop = lua_gettop(vmMain);
+
+    // Fast-path: skip thread allocation & task.defer when the Signal has no listeners.
+    lua_getref(vmMain, signalRef);
+    if (!lua_istable(vmMain, -1))
+    {
+        lua_settop(vmMain, mainTop);
+        return;
+    }
+    lua_rawgetfield(vmMain, -1, "_connections");
+    if (lua_istable(vmMain, -1) && lua_objlen(vmMain, -1) == 0)
+    {
+        lua_settop(vmMain, mainTop);
+        return;
+    }
+    lua_settop(vmMain, mainTop);
+
     lua_State* fireThread = lua_newthread(vmMain);
     if (!fireThread)
     {
@@ -736,6 +753,7 @@ static void FireSignalViaTaskDefer(lua_State* vmMain, int signalRef, const std::
 
     // Stack on fireThread: [task.defer, Signal, Fire] -> [task.defer, Fire, Signal]
     lua_insert(fireThread, -2);
+    lua_rawcheckstack(fireThread, static_cast<int>(args.size()) + 4);
     PushCommArgs(fireThread, args);
     lua_pcall(fireThread, static_cast<int>(args.size()) + 2, 0, 0);
     lua_settop(vmMain, mainTop);
@@ -809,8 +827,16 @@ static void DispatchFire(int commId, lua_State* callingL, int argStart, int narg
         }
         case LUA_TUSERDATA:
         {
-            arg.type = CommArg::USERDATA;
-            arg.udPtr = lua_touserdata(callingL, idx);
+            const char* tn = luaL_typename(callingL, idx);
+            if (tn && strcmp(tn, "Instance") == 0)
+            {
+                arg.type = CommArg::USERDATA;
+                arg.udPtr = lua_touserdata(callingL, idx);
+            }
+            else
+            {
+                arg.type = CommArg::NIL;
+            }
             break;
         }
         default:

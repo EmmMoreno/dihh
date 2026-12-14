@@ -1574,6 +1574,8 @@ int getcallbackthread(lua_State* L)
         return 1;
     }
 
+    lua_rawcheckstack(L, 1);
+    luaC_threadbarrier(L);
     setthvalue(L, L->top, reinterpret_cast<lua_State*>(CallbackThread));
     incr_top(L);
     return 1;

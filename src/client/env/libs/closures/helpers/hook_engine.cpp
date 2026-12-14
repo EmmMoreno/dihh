@@ -50,7 +50,9 @@ std::unordered_map<Proto*, ProtoHookBackup> HookedProtos;
 std::unordered_map<Proto*, Proto*> ClonedProtoOrigins;
 std::unordered_map<Closure*, NewCClosureRecord> NewCClosureRefs;
 std::unordered_set<Closure*> WrappedClosures;
-int LuaHookDispatcherRef = LUA_NOREF;
+static std::shared_mutex NewCClosureMutex;
+std::unordered_map<global_State*, int> LuaHookDispatcherRefs;
+static std::recursive_mutex g_hookWriteMutex;
 std::unordered_map<lua_State*, std::vector<NamecallFrame>> NamecallFrames;
 static std::mutex NamecallFramesMutex;
 static std::atomic<int> ActiveNamecallFrameCount{0};
@@ -131,12 +133,15 @@ void ResetLibraryState()
         HookRecords.clear();
         HookedCClosureCount.store(0, std::memory_order_release);
     }
-    HookProtoRecords.clear();
+    {
+        std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
+        HookProtoRecords.clear();
+        LuaHookDispatcherRefs.clear();
+    }
     HookedProtos.clear();
     ClonedProtoOrigins.clear();
     NewCClosureRefs.clear();
     WrappedClosures.clear();
-    LuaHookDispatcherRef = LUA_NOREF;
     {
         std::lock_guard<std::mutex> lk(NamecallFramesMutex);
         NamecallFrames.clear();
@@ -640,10 +645,13 @@ Closure* clone_closure(lua_State* L, Closure* source)
         for (int i = 0; i < source->nupvalues; ++i)
             setobj2n(L, &clone->c.upvals[i], &source->c.upvals[i]);
 
-        auto wrapped = NewCClosureRefs.find(source);
-        if (wrapped != NewCClosureRefs.end())
         {
-            NewCClosureRefs[clone] = {wrapped->second.FunctionRef, false, wrapped->second.TemporaryInstallation};
+            std::unique_lock<std::shared_mutex> lk(NewCClosureMutex);
+            auto wrapped = NewCClosureRefs.find(source);
+            if (wrapped != NewCClosureRefs.end())
+            {
+                NewCClosureRefs[clone] = {wrapped->second.FunctionRef, false, wrapped->second.TemporaryInstallation};
+            }
         }
     }
     else
@@ -793,13 +801,19 @@ inline int NewCClosureDispatcher(lua_State* L)
     if (TryForwardBadInstanceMetamethodCall(L, current, fwdRes))
         return fwdRes;
 
-    auto it = NewCClosureRefs.find(current);
-    if (it == NewCClosureRefs.end() || it->second.FunctionRef == LUA_NOREF)
+    int fnRef = LUA_NOREF;
+    {
+        std::shared_lock<std::shared_mutex> lk(NewCClosureMutex);
+        auto it = NewCClosureRefs.find(current);
+        if (it != NewCClosureRefs.end())
+            fnRef = it->second.FunctionRef;
+    }
+    if (fnRef == LUA_NOREF)
     {
         luaL_error(L, ("newcclosure: missing wrapped function"));
     }
 
-    return call_hook_body(L, it->second.FunctionRef);
+    return call_hook_body(L, fnRef);
 }
 
 inline int HookCDispatcher(lua_State* L)
@@ -809,13 +823,19 @@ inline int HookCDispatcher(lua_State* L)
     if (TryForwardBadInstanceMetamethodCall(L, current, fwdRes))
         return fwdRes;
 
-    auto it = HookRecords.find(current);
-    if (it == HookRecords.end() || it->second.HookRef == LUA_NOREF)
+    int hookRef = LUA_NOREF;
+    {
+        std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
+        auto it = HookRecords.find(current);
+        if (it != HookRecords.end())
+            hookRef = it->second.HookRef;
+    }
+    if (hookRef == LUA_NOREF)
     {
         luaL_error(L, ("hookfunction: missing hook"));
     }
 
-    return call_hook_body(L, it->second.HookRef);
+    return call_hook_body(L, hookRef);
 }
 
 int HookLuaDispatcher(lua_State* L)
@@ -838,11 +858,17 @@ int HookLuaDispatcher(lua_State* L)
             Closure* caller = clvalue(callerValue);
             if (caller && !caller->isC)
             {
-                auto byProto = HookProtoRecords.find(caller->l.p);
-                if (byProto != HookProtoRecords.end() && byProto->second != LUA_NOREF)
+                int protoRef = LUA_NOREF;
+                {
+                    std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
+                    auto byProto = HookProtoRecords.find(caller->l.p);
+                    if (byProto != HookProtoRecords.end())
+                        protoRef = byProto->second;
+                }
+                if (protoRef != LUA_NOREF)
                 {
                     lua_remove(L, 1); // drop the target the chunk passed
-                    return call_referenced_function(L, byProto->second, false);
+                    return call_referenced_function(L, protoRef, false);
                 }
             }
         }
@@ -851,13 +877,19 @@ int HookLuaDispatcher(lua_State* L)
     Closure* target = to_closure(L, 1);
     lua_remove(L, 1);
 
-    auto it = HookRecords.find(target);
-    if (it == HookRecords.end() || it->second.HookRef == LUA_NOREF)
+    int hookRef = LUA_NOREF;
+    {
+        std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
+        auto it = HookRecords.find(target);
+        if (it != HookRecords.end())
+            hookRef = it->second.HookRef;
+    }
+    if (hookRef == LUA_NOREF)
     {
         luaL_error(L, ("hookfunction: missing Lua hook"));
     }
 
-    return call_referenced_function(L, it->second.HookRef, false);
+    return call_referenced_function(L, hookRef, false);
 }
 
 // Builds a fresh dispatcher proto for one hooked Lua target. Every target
@@ -870,9 +902,16 @@ int HookLuaDispatcher(lua_State* L)
 // target->l.p before popping it so the proto stays reachable.
 static Proto* ensure_lua_hook_dispatcher_proto(lua_State* L)
 {
-    if (LuaHookDispatcherRef != LUA_NOREF)
+    int existingRef = LUA_NOREF;
     {
-        lua_getref(L, LuaHookDispatcherRef);
+        std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
+        auto it = LuaHookDispatcherRefs.find(L->global);
+        if (it != LuaHookDispatcherRefs.end())
+            existingRef = it->second;
+    }
+    if (existingRef != LUA_NOREF)
+    {
+        lua_getref(L, existingRef);
         Closure* closure = clvalue(index2addr(L, -1));
         Proto* proto = closure->l.p;
         lua_pop(L, 1);
@@ -888,7 +927,11 @@ static Proto* ensure_lua_hook_dispatcher_proto(lua_State* L)
 
     Closure* closure = clvalue(index2addr(L, -1));
     task_scheduler::SetProtoCapabilities(closure->l.p, &MaxCapabilities);
-    LuaHookDispatcherRef = lua_ref(L, -1);
+    const int newRef = lua_ref(L, -1);
+    {
+        std::unique_lock<std::shared_mutex> lk(HookRecordsMutex);
+        LuaHookDispatcherRefs[L->global] = newRef;
+    }
     Proto* proto = closure->l.p;
     lua_pop(L, 1);
     return proto;
@@ -1047,6 +1090,7 @@ inline void ensure_error_hook(lua_State* L);
 
 int hookfunction(lua_State* L, int targetIndex, int hookIndex)
 {
+    std::lock_guard<std::recursive_mutex> writeLk(g_hookWriteMutex);
     Closure* target = to_closure(L, targetIndex);
     Closure* hook = to_closure(L, hookIndex);
     if (ProtectedClosures.contains(target))
@@ -1251,31 +1295,44 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
         // A compatible C body can run in the target's own activation.
         // Keep external wrapper bindings separate from inline upvalues;
         // a zero-upvalue native allocation cannot hold a wrapper's slot.
-        auto installed = NewCClosureRefs.find(target);
-        if (installed != NewCClosureRefs.end() && installed->second.TemporaryInstallation)
         {
-            NewCClosureRefs.erase(installed);
-            WrappedClosures.erase(target);
+            std::unique_lock<std::shared_mutex> ncLk(NewCClosureMutex);
+            auto installed = NewCClosureRefs.find(target);
+            if (installed != NewCClosureRefs.end() && installed->second.TemporaryInstallation)
+            {
+                NewCClosureRefs.erase(installed);
+                WrappedClosures.erase(target);
+            }
         }
-        auto wrappedHook = NewCClosureRefs.find(hook);
-        const bool nativeTarget =
-            record.OriginalClosure && record.OriginalClosure->isC && !NewCClosureRefs.contains(record.OriginalClosure);
+        int wrappedHookFnRef = LUA_NOREF;
+        bool nativeTarget = false;
+        {
+            std::shared_lock<std::shared_mutex> ncLk(NewCClosureMutex);
+            auto wrappedHook = NewCClosureRefs.find(hook);
+            if (wrappedHook != NewCClosureRefs.end())
+                wrappedHookFnRef = wrappedHook->second.FunctionRef;
+            nativeTarget =
+                record.OriginalClosure && record.OriginalClosure->isC && !NewCClosureRefs.contains(record.OriginalClosure);
+        }
         const bool directC = nativeTarget && hook->isC && !HookRecords.contains(hook);
-        if (directC && wrappedHook != NewCClosureRefs.end() && hook->c.f == NewCClosureDispatcher)
+        if (directC && wrappedHookFnRef != LUA_NOREF && hook->c.f == NewCClosureDispatcher)
         {
             target->stacksize = hook->stacksize;
             target->preload = hook->preload;
             target->nupvalues = 0;
             target->env = record.OriginalClosure->env;
-            target->c.f = NewCClosureDispatcher;
             target->c.cont = static_cast<lua_Continuation>(hook->c.cont);
             target->c.debugname = record.OriginalClosure->c.debugname;
             if (target->env)
                 luaC_objbarrier(L, target, target->env);
             if (target->c.debugname)
                 luaC_objbarrier(L, target, target->c.debugname);
-            NewCClosureRefs[target] = {wrappedHook->second.FunctionRef, false, true};
-            WrappedClosures.insert(target);
+            {
+                std::unique_lock<std::shared_mutex> ncLk(NewCClosureMutex);
+                NewCClosureRefs[target] = {wrappedHookFnRef, false, true};
+                WrappedClosures.insert(target);
+            }
+            target->c.f = NewCClosureDispatcher;
         }
         else if (directC && hook->nupvalues <= record.OriginalClosure->nupvalues)
         {
@@ -1578,11 +1635,15 @@ int newcclosure(lua_State* L)
 
     lua_pushvalue(L, 1);
 
-    NewCClosureRefs[wrapper] = {lua_ref(L, -1), true};
+    const int fnRef = lua_ref(L, -1);
 
     lua_pop(L, 1);
 
-    WrappedClosures.insert(wrapper);
+    {
+        std::unique_lock<std::shared_mutex> lk(NewCClosureMutex);
+        NewCClosureRefs[wrapper] = {fnRef, true};
+        WrappedClosures.insert(wrapper);
+    }
 
     wrapper->env = closure->env;
 
@@ -3253,9 +3314,15 @@ bool IsExecutorClosure(Closure* closure)
             return true;
     }
 
-    if (WrappedClosures.contains(closure) || NewCClosureRefs.contains(closure) || HookRecords.contains(closure))
     {
-        return true;
+        std::shared_lock<std::shared_mutex> ncLk(NewCClosureMutex);
+        if (WrappedClosures.contains(closure) || NewCClosureRefs.contains(closure))
+            return true;
+    }
+    {
+        std::shared_lock<std::shared_mutex> hrLk(HookRecordsMutex);
+        if (HookRecords.contains(closure))
+            return true;
     }
 
     if (!closure->isC)

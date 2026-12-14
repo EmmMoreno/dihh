@@ -636,12 +636,33 @@ static void StartHangWatchdogOnce()
                                        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                    reinterpret_cast<LPCSTR>(&DescribeAddress), &selfMod);
                 uintptr_t selfStart = reinterpret_cast<uintptr_t>(selfMod);
-                uintptr_t selfEnd = 0;
-                if (selfMod)
+                if (!selfStart)
                 {
-                    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(selfMod);
-                    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(selfStart + dos->e_lfanew);
-                    selfEnd = selfStart + nt->OptionalHeader.SizeOfImage;
+                    MEMORY_BASIC_INFORMATION mbi{};
+                    if (VirtualQuery(reinterpret_cast<const void*>(&DescribeAddress), &mbi, sizeof(mbi)) &&
+                        mbi.AllocationBase)
+                    {
+                        selfStart = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+                    }
+                }
+                uintptr_t selfEnd = 0;
+                if (selfStart)
+                {
+                    __try
+                    {
+                        auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(selfStart);
+                        if (dos->e_magic == IMAGE_DOS_SIGNATURE)
+                        {
+                            auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(selfStart + dos->e_lfanew);
+                            if (nt->Signature == IMAGE_NT_SIGNATURE)
+                                selfEnd = selfStart + nt->OptionalHeader.SizeOfImage;
+                        }
+                    }
+                    __except (EXCEPTION_EXECUTE_HANDLER)
+                    {
+                    }
+                    if (!selfEnd)
+                        selfEnd = selfStart + 0x600000;
                 }
 
                 const DWORD myPid = GetCurrentProcessId();
@@ -674,7 +695,7 @@ static void StartHangWatchdogOnce()
                                 if (selfStart && selfEnd && tctx.Rsp > 0x10000)
                                 {
                                     const uintptr_t* sp = reinterpret_cast<const uintptr_t*>(tctx.Rsp);
-                                    for (int s = 0; s < 128 && hitPos + 24 < sizeof(modHits); ++s)
+                                    for (int s = 0; s < 512 && hitPos + 24 < sizeof(modHits); ++s)
                                     {
                                         uintptr_t val = 0;
                                         __try

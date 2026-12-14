@@ -19,6 +19,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
+#include <unordered_set>
 #include <vector>
 namespace Oth
 {
@@ -424,7 +425,10 @@ static void drest(Closure* o)
         return;
     auto i = g_oc.find(o);
     if (i != g_oc.end() && i->second)
+    {
         o->c.f = i->second->c.f;
+        o->c.cont = i->second->c.cont;
+    }
 }
 static void dclean(lua_State* L, Closure* o)
 {
@@ -455,8 +459,12 @@ static void dclean(lua_State* L, Closure* o)
     if (fi != g_fwd.end())
         g_fwd.erase(fi);
 }
+static std::unordered_set<lua_State*> g_borrowedUd;
+
 static void hlclean(lua_State* L, lua_State* hl)
 {
+    if (g_borrowedUd.erase(hl) > 0 && hl->userdata == L->userdata)
+        hl->userdata = nullptr;
     auto ri = g_pr.find(L);
     if (ri != g_pr.end())
     {
@@ -540,10 +548,24 @@ static int preq_impl(lua_State* L, lua_State* hl)
         *L->top = v;
         ++L->top;
     }
+    struct PnGuard
+    {
+        lua_State* L;
+        bool active = true;
+        ~PnGuard()
+        {
+            if (active)
+                g_pn.erase(L);
+        }
+    } pnGuard{L};
     g_pn.insert(L);
     luaD_call(L, L->top - (int)rq.args.size() - 1, LUA_MULTRET);
     if (L->status == LUA_YIELD || L->status == LUA_BREAK || L->status == SCHEDULED_REENTRY)
+    {
+        pnGuard.active = false;
         return -1;
+    }
+    pnGuard.active = false;
     g_pn.erase(L);
     expandstacklimit(L, L->top);
     int nr = lua_gettop(L);
@@ -620,12 +642,26 @@ static int H_impl(lua_State* L)
     g_pr[L] = lua_ref(L, -1);
     lua_pop(L, 1);
     if (L->userdata && !hl->userdata)
+    {
         hl->userdata = L->userdata;
+        g_borrowedUd.insert(hl);
+    }
     if (snc)
         hl->namecall = snc;
     g_hp[hl] = L;
     g_cb[hl] = oc;
     g_ph[L] = hl;
+    struct HlGuard
+    {
+        lua_State* L;
+        lua_State* hl;
+        bool active = true;
+        ~HlGuard()
+        {
+            if (active)
+                hlclean(L, hl);
+        }
+    } hlGuard{L, hl};
     lua_settop(L, na);
     lua_rawcheckstack(hl, na + 2);
     opush(hl, hp);
@@ -646,12 +682,17 @@ static int H_impl(lua_State* L)
     }
     L->namecall = snc;
     if (L->status == LUA_YIELD || L->status == LUA_BREAK || L->status == SCHEDULED_REENTRY)
+    {
+        hlGuard.active = false;
         return -1;
+    }
     if (st == LUA_YIELD)
     {
+        hlGuard.active = false;
         hlclean(L, hl);
         return 0;
     }
+    hlGuard.active = false;
     hlclean(L, hl);
     if (st != LUA_OK && st != -1)
     {
@@ -685,7 +726,7 @@ static int H(lua_State* L)
     __except (__exc = GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER)
     {
     }
-    OutputDebugStringA("[SEH CRASH] H\n");
+    LOGF("Oth", "[SEH CRASH] H 0x%08X", __exc);
     luaL_error(L, "[SEH] H (0x%08X)", __exc);
     return 0;
 }
@@ -836,6 +877,7 @@ int api_hook(lua_State* L)
         g_hf = H;
     Closures::HideClosure(L, oc, original);
     original->c.f = H;
+    original->c.cont = HC;
     opush(L, original);
     return 1;
 }

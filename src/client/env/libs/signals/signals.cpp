@@ -15,37 +15,60 @@
 #include <mutex>
 #include <unordered_set>
 
+namespace
+{
+struct RegionCacheEntry
+{
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+    bool valid = false;
+};
+
+static bool IsReadableRangeCached(uintptr_t start, size_t size)
+{
+    if (start < 0x10000 || start >= 0x00007FFFFFFFFFFFULL || start + size < start)
+        return false;
+
+    static thread_local RegionCacheEntry cache[256]{};
+    static thread_local uint64_t cacheTick = 0;
+    static thread_local uint32_t checkCounter = 0;
+
+    if ((++checkCounter & 1023u) == 0)
+    {
+        const uint64_t now = GetTickCount64();
+        if (now - cacheTick > 1000)
+        {
+            memset(cache, 0, sizeof(cache));
+            cacheTick = now;
+        }
+    }
+
+    const uintptr_t reqEnd = start + size;
+    RegionCacheEntry& entry = cache[(start >> 16) & 255u];
+    if (start >= entry.start && reqEnd <= entry.end)
+        return entry.valid;
+
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(reinterpret_cast<const void*>(start), &info, sizeof(info)) != sizeof(info))
+        return false;
+    const uintptr_t regStart = reinterpret_cast<uintptr_t>(info.BaseAddress);
+    const uintptr_t regEnd = regStart + info.RegionSize;
+    const bool ok = info.State == MEM_COMMIT && !(info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) && reqEnd <= regEnd;
+    entry = {regStart, regEnd, ok};
+    return ok;
+}
+} // namespace
+
 template <typename T> __forceinline static bool IsPtrValid(T value)
 {
-    const void* ptr = reinterpret_cast<const void*>(value);
-    MEMORY_BASIC_INFORMATION buffer{};
-    SIZE_T read = VirtualQuery(ptr, &buffer, sizeof(buffer));
-    if (read == 0 || read != sizeof(buffer))
-        return false;
-    if (buffer.RegionSize < sizeof(T))
-        return false;
-    if ((buffer.State & MEM_FREE) == MEM_FREE)
-        return false;
-    const DWORD valid_prot = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
-                             PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-    if ((buffer.Protect & valid_prot) != 0)
-        return true;
-    if ((buffer.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0)
-        return false;
-    return true;
+    return IsReadableRangeCached(reinterpret_cast<uintptr_t>(reinterpret_cast<const void*>(value)), sizeof(T));
 }
 
 inline bool signal_safe_read(const void* address, void* output, size_t size)
 {
     if (!address || !output || !size)
         return false;
-    MEMORY_BASIC_INFORMATION info{};
-    if (!VirtualQuery(address, &info, sizeof(info)) || info.State != MEM_COMMIT ||
-        (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
-        return false;
-    const uintptr_t start = reinterpret_cast<uintptr_t>(address);
-    const uintptr_t end = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
-    if (start + size < start || start + size > end)
+    if (!IsReadableRangeCached(reinterpret_cast<uintptr_t>(address), size))
         return false;
     __try
     {
@@ -117,6 +140,24 @@ struct CachedConnectionTable
     uint64_t generation;
 };
 
+struct ConnectionCacheKey
+{
+    global_State* global;
+    std::uintptr_t node;
+    bool operator==(const ConnectionCacheKey& o) const
+    {
+        return global == o.global && node == o.node;
+    }
+};
+
+struct ConnectionCacheKeyHasher
+{
+    size_t operator()(const ConnectionCacheKey& k) const noexcept
+    {
+        return std::hash<const void*>{}(k.global) ^ (std::hash<std::uintptr_t>{}(k.node) * 0x9E3779B97F4A7C15ULL);
+    }
+};
+
 namespace Signals
 {
 std::unordered_map<uintptr_t, std::vector<TrackedConnection>> TrackedConnectionsBySignal;
@@ -126,7 +167,8 @@ std::vector<RenderStepBinding> RenderStepBindings;
 std::vector<RenderStepBinding2> RenderStepBindings2;
 } // namespace Signals
 
-inline std::unordered_map<std::uintptr_t, CachedConnectionTable> g_connection_cache;
+inline std::unordered_map<ConnectionCacheKey, CachedConnectionTable, ConnectionCacheKeyHasher> g_connection_cache;
+inline std::mutex g_connection_cache_mutex;
 inline std::unordered_set<std::uintptr_t> g_fired_connections;
 
 // :Disconnect() disabled the connection but left it in the engine's slot list,
@@ -531,13 +573,19 @@ static int conn_disconnect(lua_State* L)
     con->IsValid = false;
 
     g_disconnected_connections.insert(con->connection);
-    const auto cached = g_connection_cache.find(con->connection);
-    if (cached != g_connection_cache.end())
+    int unrefId = LUA_NOREF;
     {
-        if (cached->second.generation == Shared::StateGeneration.load() && cached->second.ref > 0)
-            lua_unref(L, cached->second.ref);
-        g_connection_cache.erase(cached);
+        std::lock_guard<std::mutex> lk(g_connection_cache_mutex);
+        const auto cached = g_connection_cache.find({L->global, con->connection});
+        if (cached != g_connection_cache.end())
+        {
+            if (cached->second.generation == Shared::StateGeneration.load() && cached->second.ref > 0)
+                unrefId = cached->second.ref;
+            g_connection_cache.erase(cached);
+        }
     }
+    if (unrefId > 0)
+        lua_unref(L, unrefId);
     return 0;
 }
 
@@ -1415,26 +1463,31 @@ int getconnectionsV2(lua_State* L)
             continue;
 
         bool pushed = false;
-        const auto cached = g_connection_cache.find(signal);
-        if (cached != g_connection_cache.end())
+        int cachedRef = LUA_NOREF;
         {
-            if (cached->second.generation == generation && cached->second.ref > 0)
+            std::lock_guard<std::mutex> lk(g_connection_cache_mutex);
+            const auto cached = g_connection_cache.find({L->global, signal});
+            if (cached != g_connection_cache.end())
             {
-                lua_getref(L, cached->second.ref);
-                if (lua_istable(L, -1))
-                {
-                    pushed = true;
-                }
+                if (cached->second.generation == generation && cached->second.ref > 0)
+                    cachedRef = cached->second.ref;
                 else
-                {
-                    lua_pop(L, 1);
-                    lua_unref(L, cached->second.ref);
                     g_connection_cache.erase(cached);
-                }
+            }
+        }
+        if (cachedRef > 0)
+        {
+            lua_getref(L, cachedRef);
+            if (lua_istable(L, -1))
+            {
+                pushed = true;
             }
             else
             {
-                g_connection_cache.erase(cached);
+                lua_pop(L, 1);
+                lua_unref(L, cachedRef);
+                std::lock_guard<std::mutex> lk(g_connection_cache_mutex);
+                g_connection_cache.erase({L->global, signal});
             }
         }
 
@@ -1443,7 +1496,8 @@ int getconnectionsV2(lua_State* L)
             if (!push_connection_mt_safe(L, signal))
                 continue;
             const int ref = lua_ref(L, -1);
-            g_connection_cache[signal] = {ref, generation};
+            std::lock_guard<std::mutex> lk(g_connection_cache_mutex);
+            g_connection_cache[{L->global, signal}] = {ref, generation};
         }
 
         const auto tracked = TrackedConnectionsByConn.find(signal);
@@ -1544,26 +1598,31 @@ int getconnections(lua_State* L)
             continue;
 
         bool pushed = false;
-        auto cached = g_connection_cache.find(node);
-        if (cached != g_connection_cache.end())
+        int cachedRef = LUA_NOREF;
         {
-            if (cached->second.generation == generation && cached->second.ref > 0)
+            std::lock_guard<std::mutex> lk(g_connection_cache_mutex);
+            auto cached = g_connection_cache.find({L->global, node});
+            if (cached != g_connection_cache.end())
             {
-                lua_getref(L, cached->second.ref);
-                if (lua_istable(L, -1))
-                {
-                    pushed = true;
-                }
+                if (cached->second.generation == generation && cached->second.ref > 0)
+                    cachedRef = cached->second.ref;
                 else
-                {
-                    lua_pop(L, 1);
-                    lua_unref(L, cached->second.ref);
                     g_connection_cache.erase(cached);
-                }
+            }
+        }
+        if (cachedRef > 0)
+        {
+            lua_getref(L, cachedRef);
+            if (lua_istable(L, -1))
+            {
+                pushed = true;
             }
             else
             {
-                g_connection_cache.erase(cached);
+                lua_pop(L, 1);
+                lua_unref(L, cachedRef);
+                std::lock_guard<std::mutex> lk(g_connection_cache_mutex);
+                g_connection_cache.erase({L->global, node});
             }
         }
 
@@ -1572,7 +1631,8 @@ int getconnections(lua_State* L)
             if (!push_connection_mt_safe(L, node))
                 continue;
             const int ref = lua_ref(L, -1);
-            g_connection_cache[node] = {ref, generation};
+            std::lock_guard<std::mutex> lk(g_connection_cache_mutex);
+            g_connection_cache[{L->global, node}] = {ref, generation};
         }
 
         lua_rawseti(L, -2, index++);
@@ -3278,7 +3338,10 @@ void ResetLibraryState()
 {
     TrackedConnectionsBySignal.clear();
     TrackedConnectionsByConn.clear();
-    g_connection_cache.clear();
+    {
+        std::lock_guard<std::mutex> lk(g_connection_cache_mutex);
+        g_connection_cache.clear();
+    }
     g_fired_connections.clear();
     g_slot_function_ref_cache.clear();
     g_slot_sweep_failed.clear();
