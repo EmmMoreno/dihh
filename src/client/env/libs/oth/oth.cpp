@@ -19,7 +19,6 @@
 #include <cstring>
 #include <unordered_map>
 #include <unordered_set>
-#include <unordered_set>
 #include <vector>
 namespace Oth
 {
@@ -733,6 +732,8 @@ static int H(lua_State* L)
 
 static int HC_impl(lua_State* L, int status)
 {
+    if (g_hp.count(L))
+        return lua_gettop(L);
     auto pi = g_ph.find(L);
     if (pi == g_ph.end())
         return 0;
