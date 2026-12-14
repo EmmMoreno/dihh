@@ -6,9 +6,13 @@
 
 #include <Windows.h>
 
+#include <lapi.h>
 #include <lgc.h>
+#include <lobject.h>
+#include <ltable.h>
 #include <lualib.h>
 
+#include <memory>
 #include <string>
 static bool can_read(uintptr_t address, size_t size = 1) noexcept
 {
@@ -614,21 +618,81 @@ inline int Instance::cloneref(lua_State* L)
 {
     lua_check(L, 1);
     luaL_checktype(L, 1, LUA_TUSERDATA);
-    std::string ud_t = luaL_typename(L, 1);
-    if (ud_t != "Instance")
+    const char* ud_t = luaL_typename(L, 1);
+    if (!ud_t || strcmp(ud_t, "Instance") != 0)
         luaL_typeerrorL(L, 1, ("Instance"));
+
+    const TValue* origTv = luaA_toobject(L, 1);
+    Udata* origUd = ttisuserdata(origTv) ? uvalue(origTv) : nullptr;
+    auto* srcPtr = static_cast<const std::shared_ptr<void>*>(lua_touserdata(L, 1));
+
+    if (origUd && srcPtr && origUd->tag < LUA_UTAG_LIMIT && origUd->len == sizeof(std::shared_ptr<void>))
+    {
+        void* newMem = lua_newuserdatatagged(L, origUd->len, origUd->tag);
+        new (newMem) std::shared_ptr<void>(*srcPtr);
+
+        bool mtSet = false;
+        lua_getuserdatametatable(L, origUd->tag);
+        if (lua_istable(L, -1))
+        {
+            lua_setmetatable(L, -2);
+            mtSet = true;
+        }
+        else
+        {
+            lua_pop(L, 1);
+        }
+
+        if (!mtSet)
+        {
+            luaL_getmetatable(L, ("Instance"));
+            if (lua_istable(L, -1))
+            {
+                lua_setmetatable(L, -2);
+                mtSet = true;
+            }
+            else
+            {
+                lua_pop(L, 1);
+            }
+        }
+
+        if (!mtSet)
+        {
+            lua_getglobal(L, ("game"));
+            if (lua_getmetatable(L, -1))
+            {
+                lua_setmetatable(L, -3);
+                mtSet = true;
+            }
+            lua_pop(L, 1);
+        }
+
+        if (!mtSet && lua_getmetatable(L, 1))
+            lua_setmetatable(L, -2);
+
+        return 1;
+    }
+
     const auto instance = *static_cast<void**>(lua_touserdata(L, 1));
     lua_pushlightuserdata(L, Roblox::PushInstance);
     lua_rawget(L, LUA_REGISTRYINDEX);
+    LuaTable* bridgeTable = lua_istable(L, -1) ? hvalue(luaA_toobject(L, -1)) : nullptr;
     lua_pushlightuserdata(L, instance);
     lua_rawget(L, -2);
     lua_pushlightuserdata(L, instance);
     lua_pushnil(L);
     lua_rawset(L, -4);
     Roblox::PushInstance(L, lua_touserdata(L, 1));
-    lua_pushlightuserdata(L, instance);
-    lua_pushvalue(L, -3);
-    lua_rawset(L, -5);
+    if (bridgeTable)
+    {
+        TValue key;
+        setpvalue(&key, instance, 0);
+        TValue* slot = luaH_set(L, bridgeTable, &key);
+        const TValue* cachedTv = luaA_toobject(L, -2);
+        setobj2t(L, slot, cachedTv);
+        luaC_barrierfast(L, bridgeTable);
+    }
     return 1;
 }
 
