@@ -6,6 +6,7 @@
 #include <lualib.h>
 
 #include <string>
+#include <unordered_map>
 
 namespace Miscellaneous
 {
@@ -42,7 +43,10 @@ bool LaunchServer(std::wstring& error);
 // encode keys / header versions until one reads as Luau bytecode.
 // status: 200 = source in the return value, >0 = HTTP status from the
 // server, 0 = never reached it, -1 = decompiler.exe missing/failed.
-std::string Request(const std::string& bytecode, const std::string& scriptName, int& status);
+// extraHeaders are forwarded to the local decompiler as HTTP headers
+// (it understands x-decompile-flags and x-dont-reuse-var).
+std::string Request(const std::string& bytecode, const std::string& scriptName, int& status,
+                    const std::unordered_map<std::string, std::string>& extraHeaders = {});
 } // namespace Tovek
 
 int SetIdentity(lua_State* L);

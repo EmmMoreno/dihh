@@ -15,6 +15,7 @@
 #include "core/diagnostics/log.hpp"
 #include "core/execution/execution.hpp"
 #include "core/features/feature_gates.hpp"
+#include "client/env/libs/luaui/luaui.hpp"
 #include "core/globals.hpp"
 #include "core/roblox/security/xorstr.hpp"
 #include "renderer/ui/ui.hpp"
@@ -970,6 +971,9 @@ static bool ExecuteGameImpl()
     // that owns the Lua state.
     g_StepPhase.store("RunPendingCallbacks", std::memory_order_release);
     module::core::graphics::ui::c_ui::run_pending_callbacks(Shared::ExploitThread);
+
+    // Immediate-mode ImGui: the Lua callback rebuilds this frame's widgets.
+    Luaui::run_on_render(Shared::ExploitThread);
 
     g_StepPhase.store("DrawingImmediate::Render", std::memory_order_release);
     DrawingImmediate::Render(Shared::ExploitThread);

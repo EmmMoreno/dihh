@@ -143,6 +143,7 @@ void EnvironmentAPI::ResetState()
 #include "client/env/libs/script/script.hpp"
 #include "client/env/libs/signals/signals.hpp"
 #include "client/env/libs/websocket/websocket.hpp"
+#include "client/env/libs/luaui/luaui.hpp"
 
 #define LuaState L
 namespace module::core::environment
@@ -170,6 +171,7 @@ namespace Regex = ::Regex;
 namespace Script = ::Script;
 namespace Signals = ::Signals;
 namespace Websocket = ::Websocket;
+namespace Luaui = ::Luaui;
 namespace Actor = ::Actor;
 } // namespace module::core::environment
 LUAU_FASTFLAG(LuauCIProto)
@@ -707,6 +709,7 @@ void EnvironmentAPI::initalizeEnvironment(lua_State* L)
     module::core::environment::Actor::register_lib(LuaState);
     module::core::environment::RConsole::register_lib(LuaState);
     module::core::environment::Websocket::register_lib(LuaState);
+    module::core::environment::Luaui::register_lib(LuaState);
     if (Shared::InitStage >= 6)
         initialize_hooks(LuaState);
     else
@@ -1490,53 +1493,55 @@ do
     local MONTH_SEC = 30.436875 * 86400
     local YEAR_SEC = 365.2425 * 86400
 
+    -- Duration values are nanoseconds internally, like the reference
+    -- implementation: unit conversions round at the nanosecond.
     local DurationMT = {}
-    local function durationNew(sec)
-        return setmetatable({ _sec = sec }, DurationMT)
+    local function durationNew(ns)
+        return setmetatable({ _ns = ns }, DurationMT)
     end
     local function checkNumber(v, fname)
         if type(v) ~= "number" then error(fname .. " expects a number", 3) end
         return v
     end
     local Duration = {}
-    Duration.FromNanoseconds = function(v) return durationNew(checkNumber(v, "Duration.FromNanoseconds") * 1e-9) end
-    Duration.FromMicroseconds = function(v) return durationNew(checkNumber(v, "Duration.FromMicroseconds") * 1e-6) end
-    Duration.FromMilliseconds = function(v) return durationNew(checkNumber(v, "Duration.FromMilliseconds") * 1e-3) end
-    Duration.FromSeconds = function(v) return durationNew(checkNumber(v, "Duration.FromSeconds")) end
-    Duration.FromMinutes = function(v) return durationNew(checkNumber(v, "Duration.FromMinutes") * 60) end
-    Duration.FromHours = function(v) return durationNew(checkNumber(v, "Duration.FromHours") * 3600) end
-    Duration.FromDays = function(v) return durationNew(checkNumber(v, "Duration.FromDays") * 86400) end
-    Duration.FromMonths = function(v) return durationNew(checkNumber(v, "Duration.FromMonths") * MONTH_SEC) end
-    Duration.FromYears = function(v) return durationNew(checkNumber(v, "Duration.FromYears") * YEAR_SEC) end
-    Duration.TimeSinceEpoch = function() return durationNew(tick()) end
+    Duration.FromNanoseconds = function(v) return durationNew(checkNumber(v, "Duration.FromNanoseconds")) end
+    Duration.FromMicroseconds = function(v) return durationNew(checkNumber(v, "Duration.FromMicroseconds") * 1e3) end
+    Duration.FromMilliseconds = function(v) return durationNew(checkNumber(v, "Duration.FromMilliseconds") * 1e6) end
+    Duration.FromSeconds = function(v) return durationNew(checkNumber(v, "Duration.FromSeconds") * 1e9) end
+    Duration.FromMinutes = function(v) return durationNew(checkNumber(v, "Duration.FromMinutes") * 60e9) end
+    Duration.FromHours = function(v) return durationNew(checkNumber(v, "Duration.FromHours") * 3600e9) end
+    Duration.FromDays = function(v) return durationNew(checkNumber(v, "Duration.FromDays") * 86400e9) end
+    Duration.FromMonths = function(v) return durationNew(checkNumber(v, "Duration.FromMonths") * MONTH_SEC * 1e9) end
+    Duration.FromYears = function(v) return durationNew(checkNumber(v, "Duration.FromYears") * YEAR_SEC * 1e9) end
+    Duration.TimeSinceEpoch = function() return durationNew(tick() * 1e9) end
     DurationMT.__index = function(self, k)
-        local sec = rawget(self, "_sec")
-        if sec == nil then return nil end
-        if k == "Seconds" then return sec
-        elseif k == "Nanoseconds" then return sec * 1e9
-        elseif k == "Microseconds" then return sec * 1e6
-        elseif k == "Milliseconds" then return sec * 1e3
-        elseif k == "Minutes" then return sec / 60
-        elseif k == "Hours" then return sec / 3600
-        elseif k == "Days" then return sec / 86400
-        elseif k == "Months" then return sec / MONTH_SEC
-        elseif k == "Years" then return sec / YEAR_SEC
+        local ns = rawget(self, "_ns")
+        if ns == nil then return nil end
+        if k == "Nanoseconds" then return ns
+        elseif k == "Microseconds" then return ns / 1e3
+        elseif k == "Milliseconds" then return ns / 1e6
+        elseif k == "Seconds" then return ns / 1e9
+        elseif k == "Minutes" then return ns / 60e9
+        elseif k == "Hours" then return ns / 3600e9
+        elseif k == "Days" then return ns / 86400e9
+        elseif k == "Months" then return ns / (MONTH_SEC * 1e9)
+        elseif k == "Years" then return ns / (YEAR_SEC * 1e9)
         end
         return nil
     end
-    DurationMT.__tostring = function(self) return "Duration(" .. tostring(rawget(self, "_sec")) .. "s)" end
-    DurationMT.__eq = function(a, b) return type(b) == "table" and rawget(a, "_sec") == rawget(b, "_sec") end
-    DurationMT.__lt = function(a, b) return rawget(a, "_sec") < rawget(b, "_sec") end
-    DurationMT.__le = function(a, b) return rawget(a, "_sec") <= rawget(b, "_sec") end
-    DurationMT.__add = function(a, b) return durationNew(rawget(a, "_sec") + rawget(b, "_sec")) end
-    DurationMT.__sub = function(a, b) return durationNew(rawget(a, "_sec") - rawget(b, "_sec")) end
+    DurationMT.__tostring = function(self) return "Duration(" .. tostring((rawget(self, "_ns") or 0) / 1e9) .. "s)" end
+    DurationMT.__eq = function(a, b) return type(b) == "table" and rawget(a, "_ns") == rawget(b, "_ns") end
+    DurationMT.__lt = function(a, b) return rawget(a, "_ns") < rawget(b, "_ns") end
+    DurationMT.__le = function(a, b) return rawget(a, "_ns") <= rawget(b, "_ns") end
+    DurationMT.__add = function(a, b) return durationNew(rawget(a, "_ns") + rawget(b, "_ns")) end
+    DurationMT.__sub = function(a, b) return durationNew(rawget(a, "_ns") - rawget(b, "_ns")) end
 
     local StopwatchMethods = {}
     local StopwatchMT = {}
     local function stopwatchElapsed(self)
         local acc = rawget(self, "_accum") or 0
         if rawget(self, "_running") then
-            acc = acc + (tick() - (rawget(self, "_startedAt") or tick()))
+            acc = acc + (tick() - (rawget(self, "_startedAt") or tick())) * 1e9
         end
         return durationNew(acc)
     end
@@ -1548,7 +1553,7 @@ do
     end
     function StopwatchMethods.Stop(self)
         if rawget(self, "_running") then
-            rawset(self, "_accum", (rawget(self, "_accum") or 0) + (tick() - rawget(self, "_startedAt")))
+            rawset(self, "_accum", (rawget(self, "_accum") or 0) + (tick() - rawget(self, "_startedAt")) * 1e9)
             rawset(self, "_running", false)
             rawset(self, "_startedAt", nil)
         end
@@ -1598,14 +1603,14 @@ do
     end
     TimerMT.__index = function(self, k)
         if k == "Enabled" then return rawget(self, "_enabled") and true or false
-        elseif k == "Interval" then return durationNew(rawget(self, "_intervalSec") or 1)
+        elseif k == "Interval" then return durationNew((rawget(self, "_intervalSec") or 1) * 1e9)
         elseif k == "RepetitionCount" then return rawget(self, "_count")
         elseif k == "TimeLeft" then
             if not rawget(self, "_enabled") then return durationNew(0) end
             local d = (rawget(self, "_deadline") or tick()) - tick()
             if d < 0 then d = 0 end
-            return durationNew(d)
-        elseif k == "LastElapsed" then return durationNew(rawget(self, "_lastElapsedSec") or 0)
+            return durationNew(d * 1e9)
+        elseif k == "LastElapsed" then return durationNew((rawget(self, "_lastElapsedSec") or 0) * 1e9)
         elseif k == "OnElapsed" then return rawget(self, "_onElapsed")
         end
         return nil
@@ -1624,7 +1629,7 @@ do
             if type(v) ~= "table" or getmetatable(v) ~= DurationMT then
                 error("Timer.Interval must be a Duration", 2)
             end
-            local sec = rawget(v, "_sec")
+            local sec = (rawget(v, "_ns") or 0) / 1e9
             if sec ~= sec or sec <= 0 or sec == math.huge then
                 error("Timer.Interval must be finite and greater than zero", 2)
             end

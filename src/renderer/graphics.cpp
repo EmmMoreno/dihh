@@ -2,6 +2,7 @@
 
 #include "client/env/libs/drawing/drawing.hpp"
 #include "client/env/libs/drawing/helpers/immediate.hpp"
+#include "client/env/libs/luaui/luaui.hpp"
 #include "core/diagnostics/log.hpp"
 #include "core/features/feature_gates.hpp"
 #include "core/scheduler/scheduler.hpp"
@@ -20,6 +21,7 @@ std::unique_ptr<module::core::graphics::c_graphics> graphics = std::make_unique<
 
 float module::core::graphics::c_graphics::dpi_scale = 1.0f;
 bool module::core::graphics::c_graphics::show_ui = false;
+int module::core::graphics::c_graphics::vsync_override = -1;
 
 namespace
 {
@@ -514,6 +516,11 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_present(IDXGISwapChain* sw
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
     ImGui::NewFrame();
+    {
+        const ImVec2 mouse = ImGui::GetIO().MousePos;
+        Luaui::note_frame(mouse.x, mouse.y);
+        ui::snapshot_lua_frame_state();
+    }
 
     // Toasts queued by game-thread code are inserted here, the only thread
     // that touches ImGui.
@@ -527,6 +534,11 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_present(IDXGISwapChain* sw
 
     if (show_ui)
         ui::c_ui::draw();
+
+    // Lua-created windows are independent of the main panel and stay up
+    // while the internal UI feature is enabled.
+    if (FeatureGates::InternalUI())
+        ui::c_ui::draw_lua_ui();
 
     // Sync focus transitions even when show_ui is toggled from inside ui.cpp (e.g. close/hide button).
     static bool last_show_ui = false;
@@ -546,6 +558,8 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_present(IDXGISwapChain* sw
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
     fontLock.unlock();
+    if (c_graphics::vsync_override >= 0)
+        sync = static_cast<UINT>(c_graphics::vsync_override);
     return graphics->org_present(swapchain, sync, flags);
 }
 

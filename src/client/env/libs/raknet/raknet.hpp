@@ -137,6 +137,9 @@ inline bool hooked = false;
 
 static constexpr size_t MaxPacketLogEntries = 200;
 static constexpr size_t MaxStoredPacketBytes = 512;
+// Join data is kept whole (it carries the schema); capped so a hostile
+// server cannot balloon the log.
+static constexpr size_t MaxJoinPacketBytes = 16 * 1024 * 1024;
 
 using send_fn_t = int64_t(__fastcall*)(int64_t*, int64_t*, PacketPriority, PacketReliability, char, int64_t*, bool,
                                        uint32_t, uint64_t);
