@@ -1425,6 +1425,9 @@ int getcallbackvalue(lua_State* L)
 {
     luaL_checktype(L, 1, LUA_TUSERDATA);
     luaL_checktype(L, 2, LUA_TSTRING);
+    // return_raw: hand back the stored callback value without callable
+    // filtering (a non-function stored value is returned as-is).
+    const bool returnRaw = lua_toboolean(L, 3) != 0;
 
     uintptr_t TrackedInstance = 0;
     void* Userdata = lua_touserdata(L, 1);
@@ -1447,7 +1450,7 @@ int getcallbackvalue(lua_State* L)
             {
                 lua_rawgeti(L, LUA_REGISTRYINDEX, CallbackIt->second.FunctionRef);
 
-                if (lua_isfunction(L, -1))
+                if (returnRaw || lua_isfunction(L, -1))
                     return 1;
 
                 lua_pop(L, 1);
@@ -1499,7 +1502,7 @@ int getcallbackvalue(lua_State* L)
 
     lua_rawgeti(L, LUA_REGISTRYINDEX, static_cast<int>(FunctionRef));
 
-    if (!lua_isfunction(L, -1))
+    if (!returnRaw && !lua_isfunction(L, -1))
     {
         lua_pop(L, 1);
         lua_pushnil(L);

@@ -107,6 +107,7 @@
     <ClCompile Include="src\client\env\libs\crypt\crypt.cpp" />
     <ClCompile Include="src\client\env\libs\debug\debug.cpp" />
     <ClCompile Include="src\client\env\libs\drawing\drawing.cpp" />
+    <ClCompile Include="src\client\env\libs\drawing\helpers\drawfont.cpp" />
     <ClCompile Include="src\client\env\libs\drawing\helpers\immediate.cpp" />
     <ClCompile Include="src\client\env\libs\emu\emu.cpp" />
     <ClCompile Include="src\client\env\libs\file_dialog\file_dialog.cpp" />
@@ -123,6 +124,7 @@
     <ClCompile Include="src\client\env\libs\rconsole\rconsole.cpp" />
     <ClCompile Include="src\client\env\libs\reflection\reflection.cpp" />
     <ClCompile Include="src\client\env\libs\regex\regex.cpp" />
+    <ClCompile Include="src\client\env\libs\script\disasm.cpp" />
     <ClCompile Include="src\client\env\libs\script\helpers\core_anchors.cpp" />
     <ClCompile Include="src\client\env\libs\script\script.cpp" />
     <ClCompile Include="src\client\env\libs\signals\signals.cpp" />
@@ -164,6 +166,7 @@
     <ClInclude Include="src\client\env\libs\crypt\helpers\sha3.hpp" />
     <ClInclude Include="src\client\env\libs\debug\debug.hpp" />
     <ClInclude Include="src\client\env\libs\drawing\drawing.hpp" />
+    <ClInclude Include="src\client\env\libs\drawing\helpers\drawfont.hpp" />
     <ClInclude Include="src\client\env\libs\drawing\helpers\immediate.hpp" />
     <ClInclude Include="src\client\env\libs\file_dialog\file_dialog.hpp" />
     <ClInclude Include="src\client\env\libs\filesystem\filesystem.hpp" />
@@ -181,6 +184,7 @@
     <ClInclude Include="src\client\env\libs\rconsole\rconsole.hpp" />
     <ClInclude Include="src\client\env\libs\reflection\reflection.hpp" />
     <ClInclude Include="src\client\env\libs\regex\regex.hpp" />
+    <ClInclude Include="src\client\env\libs\script\disasm.hpp" />
     <ClInclude Include="src\client\env\libs\script\helpers\core_anchors.hpp" />
     <ClInclude Include="src\client\env\libs\script\script.hpp" />
     <ClInclude Include="src\client\env\libs\signals\signals.hpp" />

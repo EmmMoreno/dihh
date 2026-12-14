@@ -491,9 +491,15 @@ bool module::core::graphics::c_graphics::initialize_imgui()
 HRESULT WINAPI module::core::graphics::c_graphics::hk_present(IDXGISwapChain* swapchain, UINT sync, UINT flags)
 {
     static std::once_flag imgui_init;
+    // The whole ImGui frame reads the font atlas (NewFrame, text draw commands,
+    // texture upload); DrawFont.Register mutates it under the exclusive side.
+    std::shared_lock<std::shared_mutex> fontLock(Drawing::g_fontMutex);
     std::call_once(imgui_init, []() { graphics->is_imgui_initialized = graphics->initialize_imgui(); });
     if (!graphics->is_imgui_initialized)
+    {
+        fontLock.unlock();
         return graphics->org_present(swapchain, sync, flags);
+    }
 
     if (!graphics->d3d11_rendertargetview)
     {
@@ -539,6 +545,7 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_present(IDXGISwapChain* sw
     graphics->d3d11_devicecontext->OMSetRenderTargets(1, &graphics->d3d11_rendertargetview, nullptr);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
+    fontLock.unlock();
     return graphics->org_present(swapchain, sync, flags);
 }
 
