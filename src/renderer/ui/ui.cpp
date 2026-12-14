@@ -39,10 +39,9 @@ int module::core::graphics::ui::c_ui::active_tab = 0;
 int module::core::graphics::ui::c_ui::tab_counter = 0;
 int module::core::graphics::ui::c_ui::current_script = 0;
 
-static const char* script_labels[] = {"infinite_yield.lua", "unc_check.lua",       "vuln_test.lua",
-                                      "unnamed_esp.lua",    "myriad.lua",          "sunc.lua",
-                                      "cobalt.lua",         "dex.lua",             "executor_tester.lua",
-                                      "debunc.lua",         "thoroughtest.lua"};
+static const char* script_labels[] = {"infinite_yield.lua",  "unc_check.lua", "vuln_test.lua",   "unnamed_esp.lua",
+                                      "myriad.lua",          "sunc.lua",      "cobalt.lua",      "dex.lua",
+                                      "executor_tester.lua", "debunc.lua",    "thoroughtest.lua"};
 
 static const char* script_sources[] = {
     ("loadstring(game:HttpGet(\"https://raw.githubusercontent.com/EdgeIY/infiniteyield/master/source\"))()"),

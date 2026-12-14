@@ -1311,8 +1311,8 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
             auto wrappedHook = NewCClosureRefs.find(hook);
             if (wrappedHook != NewCClosureRefs.end())
                 wrappedHookFnRef = wrappedHook->second.FunctionRef;
-            nativeTarget =
-                record.OriginalClosure && record.OriginalClosure->isC && !NewCClosureRefs.contains(record.OriginalClosure);
+            nativeTarget = record.OriginalClosure && record.OriginalClosure->isC &&
+                           !NewCClosureRefs.contains(record.OriginalClosure);
         }
         const bool directC = nativeTarget && hook->isC && !HookRecords.contains(hook);
         if (directC && wrappedHookFnRef != LUA_NOREF && hook->c.f == NewCClosureDispatcher)
