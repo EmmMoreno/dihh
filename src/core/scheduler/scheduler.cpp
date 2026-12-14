@@ -398,7 +398,6 @@ static std::atomic<uint64_t> g_LastStepTickMs{0};
 static std::atomic<DWORD> g_StepThreadId{0};
 static std::atomic<const char*> g_StepPhase{"idle"};
 static std::atomic<bool> g_InStepHook{false};
-#ifdef _DEBUG
 static std::atomic<bool> g_WatchdogStarted{false};
 
 static void DescribeAddress(uintptr_t addr, char* out, size_t outSize)
@@ -483,6 +482,26 @@ static bool TryDumpLuaStateStack(uintptr_t cand, char* out, size_t outSize)
         }
         if (pos + 2 < outSize)
             snprintf(out + pos, outSize - pos, "]");
+        if (L->ci && L->ci->base && L->top && L->top > L->ci->base && pos + 32 < outSize)
+        {
+            pos = strlen(out);
+            pos += static_cast<size_t>(snprintf(out + pos, outSize - pos, " vals=["));
+            int n = 0;
+            for (TValue* v = L->ci->base; v < L->top && n < 10 && pos + 32 < outSize; ++v, ++n)
+            {
+                if (!CheckMemory(reinterpret_cast<uintptr_t>(v)))
+                    break;
+                if (v->tt == LUA_TNUMBER)
+                    pos += static_cast<size_t>(snprintf(out + pos, outSize - pos, "%.4g,", v->value.n));
+                else if (v->tt == LUA_TSTRING && v->value.gc && CheckMemory(reinterpret_cast<uintptr_t>(v->value.gc)))
+                    pos += static_cast<size_t>(
+                        snprintf(out + pos, outSize - pos, "\"%.16s\",", getstr(reinterpret_cast<TString*>(v->value.gc))));
+                else
+                    pos += static_cast<size_t>(snprintf(out + pos, outSize - pos, "t%d,", v->tt));
+            }
+            if (pos + 2 < outSize)
+                snprintf(out + pos, outSize - pos, "]");
+        }
         return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)
@@ -541,7 +560,7 @@ static void StartHangWatchdogOnce()
             while (true)
             {
                 Sleep(1000);
-                if (!Shared::IsInitializedOnGame || Shared::JobStepLocked)
+                if (!FeatureGates::Logs() || !Shared::IsInitializedOnGame || Shared::JobStepLocked)
                 {
                     reported = false;
                     continue;
@@ -680,10 +699,33 @@ static void StartHangWatchdogOnce()
                                                           strstr(tDesc, "KERNELBASE.dll") != nullptr;
                                 if (!inSystemWait || hitPos > 0)
                                 {
-                                    LOGF("Watchdog", "  Thread tid=%lu rip=%s moduleStack=[%s]",
-                                         static_cast<unsigned long>(te.th32ThreadID), tDesc, modHits);
                                     if (!inSystemWait)
+                                    {
                                         DumpLuaStackFromContext(tctx, te.th32ThreadID);
+                                        ResumeThread(hT);
+                                        Sleep(50);
+                                        uintptr_t tRip2 = tRip;
+                                        if (SuspendThread(hT) != static_cast<DWORD>(-1))
+                                        {
+                                            CONTEXT tctx2{};
+                                            tctx2.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+                                            if (GetThreadContext(hT, &tctx2))
+                                            {
+                                                tRip2 = static_cast<uintptr_t>(tctx2.Rip);
+                                                char tDesc2[128]{};
+                                                DescribeAddress(tRip2, tDesc2, sizeof(tDesc2));
+                                                LOGF("Watchdog", "  Thread tid=%lu rip1=%s rip2=%s [%s] moduleStack=[%s]",
+                                                     static_cast<unsigned long>(te.th32ThreadID), tDesc, tDesc2,
+                                                     (tRip == tRip2) ? "STUCK/BLOCKED" : "SPINNING", modHits);
+                                                DumpLuaStackFromContext(tctx2, te.th32ThreadID);
+                                            }
+                                        }
+                                    }
+                                    else
+                                    {
+                                        LOGF("Watchdog", "  Thread tid=%lu rip=%s moduleStack=[%s]",
+                                             static_cast<unsigned long>(te.th32ThreadID), tDesc, modHits);
+                                    }
                                 }
                             }
                             ResumeThread(hT);
@@ -696,9 +738,6 @@ static void StartHangWatchdogOnce()
         })
         .detach();
 }
-#else
-static void StartHangWatchdogOnce() {}
-#endif
 
 static std::mutex g_ArmedTpMutex;
 static std::vector<std::string> g_ArmedTpScripts;

@@ -3072,43 +3072,57 @@ int Defersignal(lua_State* L)
     lua_getfield(L, 1, (("Connect")));
     lua_pushvalue(L, 1);
     lua_pushcclosure(L, [](lua_State*) -> int { return 0; }, 0, 0);
-    lua_pcall(L, 2, 1, 0);
+    if (lua_pcall(L, 2, 1, 0) != LUA_OK)
+    {
+        lua_pop(L, 1);
+        return 0;
+    }
 
-    const auto UserData = *reinterpret_cast<std::uintptr_t*>(lua_touserdata(L, -1));
-    auto signal = *reinterpret_cast<std::uintptr_t*>(UserData + Offsets::connection::next);
+    uintptr_t sentinelBase = 0;
+    if (lua_isuserdata(L, -1) && lua_objlen(L, -1) >= sizeof(uintptr_t))
+        signal_safe_read(lua_touserdata(L, -1), &sentinelBase, sizeof(sentinelBase));
+
+    uintptr_t signal = 0;
+    if (sentinelBase)
+        signal_safe_read(reinterpret_cast<void*>(sentinelBase + Offsets::connection::next), &signal, sizeof(signal));
 
     lua_getfield(L, -1, (("Disconnect")));
     lua_insert(L, -2);
-    lua_pcall(L, 1, 0, 0);
+    if (lua_pcall(L, 1, 0, 0) != LUA_OK)
+        lua_pop(L, 1);
     lua_remove(L, 1);
 
-    if (!signal)
+    if (!signal || signal == sentinelBase)
         return 0;
 
-    int ArgumentCount = lua_gettop(L);
-
-    auto count = 1;
-
-    do
+    const int ArgumentCount = lua_gettop(L);
+    int steps = 0;
+    while (signal != 0 && signal != sentinelBase && steps++ < 4096)
     {
-        const auto weak_ref = get_weak_object_ptr_signal(signal);
+        const auto weak_ref = get_weak_object_ptr(signal);
         if (weak_ref)
         {
-            const auto function = get_connection_function_signal(weak_ref);
-            if (function)
+            const auto function = get_connection_function(weak_ref);
+            if (function && function->tt == LUA_TFUNCTION && lua_checkstack(L, ArgumentCount + 4))
             {
+                lua_getglobal(L, ("task"));
+                lua_getfield(L, -1, ("defer"));
+                lua_remove(L, -2);
                 setclvalue(L, L->top, function);
-                L->top++;
-
+                incr_top(L);
                 for (int i = 1; i <= ArgumentCount; i++)
                     lua_pushvalue(L, i);
-
-                Roblox::TaskDeferT(L);
+                if (lua_pcall(L, ArgumentCount + 1, 0, 0) != LUA_OK)
+                    lua_pop(L, 1);
             }
         }
 
-        signal = *reinterpret_cast<std::uintptr_t*>(signal + Offsets::connection::next);
-    } while (signal != 0);
+        uintptr_t nextSignal = 0;
+        if (!signal_safe_read(reinterpret_cast<void*>(signal + Offsets::connection::next), &nextSignal,
+                              sizeof(nextSignal)))
+            break;
+        signal = nextSignal;
+    }
 
     return 0;
 };

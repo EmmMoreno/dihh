@@ -1051,6 +1051,11 @@ int hookfunction(lua_State* L, int targetIndex, int hookIndex)
     Closure* hook = to_closure(L, hookIndex);
     if (ProtectedClosures.contains(target))
         luaL_error(L, ("hookfunction: target is protected"));
+    if (target == hook)
+    {
+        push_clone(L, target);
+        return 1;
+    }
 
     // Hooking a C builtin requires disabling safeenv fastcalls on this thread's
     // globals and active Lua frames so LOP_FASTCALL routes through the hooked
@@ -1743,7 +1748,7 @@ int loadstring(lua_State* L)
 
     std::string CachedBytecode;
     if (Execution::TryGetCachedBytecode(Source, CachedBytecode))
-        return PushLoadstringWrapper(L, Source, ChunkName, CachedBytecode);
+        return FinishLoadstring(L, CachedBytecode, ChunkName.c_str());
 
     if (sourceLen >= 16384 && lua_isyieldable(L))
     {
@@ -1751,13 +1756,13 @@ int loadstring(lua_State* L)
                                         [Source, ChunkName]() mutable -> std::function<int(lua_State*)>
                                         {
                                             std::string Bytecode = Execution::CompileScript(Source);
-                                            return [Source, ChunkName, Bytecode](lua_State* L) -> int
-                                            { return PushLoadstringWrapper(L, Source, ChunkName, Bytecode); };
+                                            return [ChunkName, Bytecode](lua_State* L) -> int
+                                            { return FinishLoadstring(L, Bytecode, ChunkName.c_str()); };
                                         });
     }
 
     std::string Bytecode = Execution::CompileScript(Source);
-    return PushLoadstringWrapper(L, Source, ChunkName, Bytecode);
+    return FinishLoadstring(L, Bytecode, ChunkName.c_str());
 }
 
 // detection fix: Function Type Conversion
@@ -2482,7 +2487,7 @@ inline int getfenv(lua_State* L)
             lua_setsafeenv(L, -1, false);
             return 1;
         }
-        bool useClosureEnv = fn && (HardenedErrorFrames.contains(fn) || IsInstanceMetamethodFunction(fn->c.f));
+        bool useClosureEnv = fn && ((!directArg && HardenedErrorFrames.contains(fn)) || IsInstanceMetamethodFunction(fn->c.f));
         if (!useClosureEnv && fn)
         {
             std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);

@@ -167,11 +167,6 @@ int rconsoleclear(lua_State* L)
 
 int rconsoleprint(lua_State* L)
 {
-    std::lock_guard<std::mutex> lock(ConsoleMutex);
-
-    if (!EnsureConsole())
-        return 0;
-
     luaL_checkany(L, 1);
 
     std::string text;
@@ -197,17 +192,16 @@ int rconsoleprint(lua_State* L)
     if (!lua_isnone(L, 3))
         escape = lua_toboolean(L, 3) != 0;
 
+    std::lock_guard<std::mutex> lock(ConsoleMutex);
+    if (!EnsureConsole())
+        return 0;
+
     WriteToConsole(text.c_str(), FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_BLUE);
     return 0;
 }
 
 int rconsoleinfo(lua_State* L)
 {
-    std::lock_guard<std::mutex> lock(ConsoleMutex);
-
-    if (!EnsureConsole())
-        return 0;
-
     luaL_checkany(L, 1);
 
     std::string text;
@@ -218,6 +212,10 @@ int rconsoleinfo(lua_State* L)
     if (str)
         text = str;
     lua_pop(L, 1);
+
+    std::lock_guard<std::mutex> lock(ConsoleMutex);
+    if (!EnsureConsole())
+        return 0;
 
     // Prefix with [INFO] in cyan
     std::string output = "@@CYAN@@@@LIGHT_BLUE@@[INFO]@@RESET@@ " + text;
@@ -227,11 +225,6 @@ int rconsoleinfo(lua_State* L)
 
 int rconsolewarn(lua_State* L)
 {
-    std::lock_guard<std::mutex> lock(ConsoleMutex);
-
-    if (!EnsureConsole())
-        return 0;
-
     luaL_checkany(L, 1);
 
     std::string text;
@@ -242,6 +235,10 @@ int rconsolewarn(lua_State* L)
     if (str)
         text = str;
     lua_pop(L, 1);
+
+    std::lock_guard<std::mutex> lock(ConsoleMutex);
+    if (!EnsureConsole())
+        return 0;
 
     std::string output = "@@YELLOW@@@@LIGHT_GREEN@@[WARN]@@RESET@@ " + text;
     WriteToConsole(output.c_str(), FOREGROUND_RED | FOREGROUND_GREEN | FOREGROUND_INTENSITY);
@@ -250,18 +247,6 @@ int rconsolewarn(lua_State* L)
 
 int rconsoleerr(lua_State* L)
 {
-    std::lock_guard<std::mutex> lock(ConsoleMutex);
-
-    if (!EnsureConsole())
-    {
-        // Still return the error string even if no console
-        luaL_checkany(L, 1);
-        lua_getglobal(L, "tostring");
-        lua_pushvalue(L, 1);
-        lua_call(L, 1, 1);
-        return 1;
-    }
-
     luaL_checkany(L, 1);
 
     std::string text;
@@ -273,8 +258,14 @@ int rconsoleerr(lua_State* L)
         text = str;
     lua_pop(L, 1);
 
-    std::string output = "@@RED@@@@LIGHT_RED@@[ERROR]@@RESET@@ " + text;
-    WriteToConsole(output.c_str(), FOREGROUND_RED | FOREGROUND_INTENSITY);
+    {
+        std::lock_guard<std::mutex> lock(ConsoleMutex);
+        if (EnsureConsole())
+        {
+            std::string output = "@@RED@@@@LIGHT_RED@@[ERROR]@@RESET@@ " + text;
+            WriteToConsole(output.c_str(), FOREGROUND_RED | FOREGROUND_INTENSITY);
+        }
+    }
 
     // Also return the string
     lua_pushstring(L, text.c_str());
@@ -283,29 +274,33 @@ int rconsoleerr(lua_State* L)
 
 int rconsoleinput(lua_State* L)
 {
-    std::lock_guard<std::mutex> lock(ConsoleMutex);
-
-    if (!EnsureConsole())
+    HANDLE inputHandle = INVALID_HANDLE_VALUE;
     {
-        lua_pushstring(L, "");
-        return 1;
-    }
+        std::lock_guard<std::mutex> lock(ConsoleMutex);
 
-    // Flush any pending output
-    if (ConsoleHandle != INVALID_HANDLE_VALUE)
-    {
-        // Show prompt
-        DWORD written = 0;
-        WriteConsoleA(ConsoleHandle, "> ", 2, &written, nullptr);
+        if (!EnsureConsole())
+        {
+            lua_pushstring(L, "");
+            return 1;
+        }
+
+        // Flush any pending output
+        if (ConsoleHandle != INVALID_HANDLE_VALUE)
+        {
+            // Show prompt
+            DWORD written = 0;
+            WriteConsoleA(ConsoleHandle, "> ", 2, &written, nullptr);
+        }
+        inputHandle = ConsoleInputHandle;
     }
 
     char buffer[4096] = {0};
     DWORD read = 0;
 
-    if (ConsoleInputHandle != INVALID_HANDLE_VALUE)
+    if (inputHandle != INVALID_HANDLE_VALUE)
     {
         // Use ReadConsoleA for proper line input
-        ReadConsoleA(ConsoleInputHandle, buffer, sizeof(buffer) - 1, &read, nullptr);
+        ReadConsoleA(inputHandle, buffer, sizeof(buffer) - 1, &read, nullptr);
 
         // Remove trailing \r\n
         while (read > 0 && (buffer[read - 1] == '\n' || buffer[read - 1] == '\r'))
