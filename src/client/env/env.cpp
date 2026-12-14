@@ -863,14 +863,21 @@ do
         socket.OnMessage = messages.Event
         socket.OnClose = closed.Event
 
-        function socket.Send(self, message)
+        function socket.Send(self, message, binary)
             if self ~= socket then
+                binary = message
                 message = self
             end
+            local payload
             if type(message) == "string" then
-                __ws_send(id, message)
+                payload = message
             else
-                __ws_send(id, tostring(message))
+                payload = tostring(message)
+            end
+            if type(binary) == "boolean" then
+                __ws_send(id, payload, binary)
+            else
+                __ws_send(id, payload)
             end
         end
 

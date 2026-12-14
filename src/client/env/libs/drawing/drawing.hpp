@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -50,6 +51,9 @@ struct Object
     float outR = 0.0f, outG = 0.0f, outB = 0.0f;
     float posX = 0.0f, posY = 0.0f;
     int font = 0;
+    // Set by assigning a DrawFont to Text.Font; wins over `font` when set.
+    ImFont* customFont = nullptr;
+    float customFontSize = 0.0f;
     float textBoundsX = 0.0f, textBoundsY = 0.0f;
 
     float radius = 0.0f;
@@ -92,6 +96,11 @@ extern float g_dpiScale;
 
 extern ImFont* g_Fonts[4];
 
+// Guards the ImGui font atlas. The render thread holds it shared for the whole
+// ImGui frame (ImGui_ImplDX11_NewFrame .. RenderDrawData); DrawFont.Register
+// takes it exclusively to add a font and rebuild the atlas.
+extern std::shared_mutex g_fontMutex;
+
 struct PendingImage
 {
     std::uint64_t id;
@@ -118,6 +127,7 @@ static int funcnameinc = 0;
 
 // Public interface
 bool ImGuiReady();
+void PushVector2(lua_State* L, float x, float y);
 void ClearAll();
 void DrainPendingImages();
 void PushPendingImage(std::uint64_t id, std::string bytes);

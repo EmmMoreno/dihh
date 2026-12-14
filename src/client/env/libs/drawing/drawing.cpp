@@ -1,6 +1,7 @@
 #include "client/env/libs/drawing/drawing.hpp"
 
 #include "client/env/env.hpp"
+#include "client/env/libs/drawing/helpers/drawfont.hpp"
 #include "core/execution/execution.hpp"
 #include "core/globals.hpp"
 #include "utils/utils.hpp"
@@ -75,7 +76,17 @@ void RecalcTextBounds(Object* o)
         o->textBoundsY = o->textSize;
         return;
     }
-    ImFont* f = PickFont(o->font);
+    // Measuring walks the baked glyph table; a concurrent atlas rebuild in
+    // DrawFont.Register would invalidate it. Never block here (the caller may
+    // hold g_mutex): fall back to the estimate when the rebuild is running.
+    std::shared_lock<std::shared_mutex> fontLock(g_fontMutex, std::try_to_lock);
+    if (!fontLock.owns_lock())
+    {
+        o->textBoundsX = (float)o->text.size() * o->textSize * 0.55f;
+        o->textBoundsY = o->textSize;
+        return;
+    }
+    ImFont* f = o->customFont ? o->customFont : PickFont(o->font);
     if (!f)
     {
         o->textBoundsX = (float)o->text.size() * o->textSize * 0.55f;
@@ -449,6 +460,11 @@ int PushProperty(lua_State* L, const ObjectRef& ref, const char* key)
         }
         if (!strcmp(key, ("Font")))
         {
+            if (o->customFont)
+            {
+                PushDrawFont(L, o->customFont, o->customFontSize);
+                return 1;
+            }
             lua_pushinteger(L, o->font);
             return 1;
         }
@@ -700,6 +716,17 @@ void AssignProperty(lua_State* L, const ObjectRef& ref, const char* key, int vid
         }
         if (!strcmp(key, ("Font")))
         {
+            DrawFontUdata* df = ToDrawFont(L, vidx);
+            if (df)
+            {
+                if (!df->alive || !df->font)
+                    luaL_argerror(L, vidx, ("invalid DrawFont"));
+                o->customFont = df->font;
+                o->customFontSize = df->pixelSize;
+                return;
+            }
+            o->customFont = nullptr;
+            o->customFontSize = 0.0f;
             o->font = (int)luaL_checkinteger(L, vidx);
             return;
         }
@@ -1111,7 +1138,7 @@ void RenderAll(ImDrawList* dl)
             if (!Finite2(o->posX, o->posY))
                 break;
 
-            ImFont* font = PickFont(o->font);
+            ImFont* font = o->customFont ? o->customFont : PickFont(o->font);
             if (!font)
                 break;
 
@@ -1331,6 +1358,8 @@ void register_lib(lua_State* L)
     lua_setfield(L, -2, ("Font"));
 
     lua_setglobal(L, ("Drawing"));
+
+    RegisterDrawFontGlobal(L);
 
     Environment->make_global(L, ("cleardrawcache"), L_ClearCache, funcnameinc++);
     Environment->make_global(L, ("clear_draw_cache"), L_ClearCache, funcnameinc++);

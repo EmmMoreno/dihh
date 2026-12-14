@@ -2,6 +2,7 @@
 
 #include "client/env/env.hpp"
 #include "client/env/libs/oth/oth.hpp"
+#include "client/env/libs/script/disasm.hpp"
 #include "client/env/libs/script/helpers/core_anchors.hpp"
 #include "core/diagnostics/log.hpp"
 
@@ -3514,6 +3515,7 @@ void register_lib(lua_State* L)
     Environment->make_global(L, ("iscorescript"), iscorescript, Script::funcnameinc++);
     Environment->make_global(L, ("getscriptbytecode"), getscriptbytecode, Script::funcnameinc++);
     Environment->make_global(L, ("dumpstring"), getscriptbytecode, Script::funcnameinc++);
+    Environment->make_global(L, ("disassemble"), disassemble, Script::funcnameinc++);
     Environment->make_global(L, ("getallthreads"), getallthreads, Script::funcnameinc++);
 }
 } // namespace Script
