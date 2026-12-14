@@ -168,33 +168,50 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ steps.version.outputs.tag }}"
-          $prevTag = git tag --list "v[0-9]*.[0-9]*.[0-9]*" --sort=-v:refname |
+          $prevTag = git tag --list "v[0-9]*.[0-9]*" --sort=-v:refname |
             Where-Object { $_ -ne $tag } |
             Select-Object -First 1
 
           $range = if ($prevTag) { "$prevTag..HEAD" } else { "HEAD" }
-          $rawCommits = git log $range --no-merges --pretty=format:"%h|%s"
+          $repo = "${{ github.repository }}"
+          $rawCommits = git log $range --first-parent --pretty=format:"%h%x1f%s%x1f%b%x1e"
+          $entries = ($rawCommits -join "`n") -split "`x1e"
 
           $lines = @()
-          foreach ($entry in $rawCommits) {
-            if (-not $entry) { continue }
-            $parts = $entry -split '\|', 2
-            $sha = $parts[0]
-            $subject = $parts[1]
+          foreach ($entry in $entries) {
+            $trimmed = $entry.Trim()
+            if (-not $trimmed) { continue }
+            $parts = $trimmed -split "`x1f", 3
+            $sha = $parts[0].Trim()
+            $subject = $parts[1].Trim()
+            $bodyText = if ($parts.Length -ge 3) { $parts[2].Trim() } else { "" }
+
             if ($subject -match '^style:\s*auto-format') { continue }
             if ($subject -match '^chore:\s*bump version') { continue }
-            # Skip squash-merged PR commits; GitHub's generate_release_notes lists those with PR links.
-            if ($subject -match '\(#\d+\)\s*$') { continue }
-            $lines += "- $subject (``$sha``)"
+
+            if ($subject -match '^Merge pull request #(\d+) from ') {
+              $prNum = $Matches[1]
+              $prTitle = ($bodyText -split "`r?`n" | Where-Object { $_.Trim() -ne "" } | Select-Object -First 1)
+              if (-not $prTitle) { $prTitle = $subject }
+              $lines += "- $prTitle (#$prNum)"
+            } else {
+              $lines += "- $subject (``$sha``)"
+            }
           }
 
           $notesPath = "dist/RELEASE_NOTES.md"
+          $out = @("## Updates", "")
           if ($lines.Count -gt 0) {
-            $body = @("## Changes") + $lines
-            $body -join "`n" | Out-File -FilePath $notesPath -Encoding utf8
+            $out += $lines
           } else {
-            "" | Out-File -FilePath $notesPath -Encoding utf8
+            $out += "- Maintenance and stability updates"
           }
+          if ($prevTag) {
+            $out += ""
+            $out += "**Full Changelog**: https://github.com/$repo/compare/$prevTag...$tag"
+          }
+
+          $out -join "`n" | Out-File -FilePath $notesPath -Encoding utf8
           Write-Host "Generated release notes (range=$range, entries=$($lines.Count)):"
           Get-Content $notesPath
 
@@ -205,7 +222,7 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag }}
           name: Orion ${{ steps.version.outputs.tag }}
           body_path: dist/RELEASE_NOTES.md
-          generate_release_notes: true
+          generate_release_notes: false
           make_latest: true
           files: |
             dist/Module.dll
