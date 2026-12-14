@@ -1692,6 +1692,28 @@ void PushTable(lua_State* L, LuaTable* Table)
     incr_top(L);
 }
 
+static LuaTable* SafeGetClosureEnv(const Closure* fn) noexcept
+{
+    const uintptr_t p = reinterpret_cast<uintptr_t>(fn);
+    if (p < 0x10000 || p > 0x7FFFFFFFFFFFULL)
+        return nullptr;
+
+    __try
+    {
+        if (fn->tt != LUA_TFUNCTION)
+            return nullptr;
+        LuaTable* env = fn->env;
+        const uintptr_t ep = reinterpret_cast<uintptr_t>(env);
+        if (ep < 0x10000 || ep > 0x7FFFFFFFFFFFULL || env->tt != LUA_TTABLE)
+            return nullptr;
+        return env;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return nullptr;
+    }
+}
+
 int getcallingscript(lua_State* L)
 {
     // A stale or reused CallInfo can carry a non-stack func slot;
@@ -1705,14 +1727,6 @@ int getcallingscript(lua_State* L)
 
     const StkId stackLo = L->stack;
     const StkId stackHi = stackLo ? stackLo + L->stacksize : stackLo;
-    const auto readable = [](const void* p) -> bool
-    {
-        if (!p)
-            return false;
-        MEMORY_BASIC_INFORMATION mbi{};
-        return VirtualQuery(p, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_COMMIT &&
-               !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
-    };
 
     for (CallInfo* Frame = L->ci; Frame >= L->base_ci; --Frame)
     {
@@ -1721,10 +1735,11 @@ int getcallingscript(lua_State* L)
             continue;
 
         Closure* Function = clvalue(Frame->func);
-        if (!Function || !readable(Function) || !Function->env || !readable(Function->env))
+        LuaTable* Env = SafeGetClosureEnv(Function);
+        if (!Env)
             continue;
 
-        PushTable(L, Function->env);
+        PushTable(L, Env);
         lua_getfield(L, -1, ("script"));
         lua_remove(L, -2);
 
