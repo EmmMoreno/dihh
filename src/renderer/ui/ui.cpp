@@ -1,5 +1,6 @@
 #include "renderer/ui/ui.hpp"
 
+#include "client/env/libs/drawing/drawing.hpp"
 #include "core/diagnostics/log.hpp"
 #include "core/emulator/emu_bridge.hpp"
 #include "core/features/feature_gates.hpp"
@@ -7,7 +8,6 @@
 #include "core/module_info.hpp"
 #include "core/scheduler/scheduler.hpp"
 #include "core/updater/updater.hpp"
-#include "client/env/libs/drawing/drawing.hpp"
 #include "renderer/anti_afk.hpp"
 #include "renderer/graphics.hpp"
 
@@ -2423,14 +2423,13 @@ std::string browser_url_encode(const std::string& value)
 
 bool browser_http_get(const std::string& url, std::string& body, std::string& error)
 {
-    const cpr::Response response =
-        cpr::Get(cpr::Url{url},
-                 cpr::Header{{"User-Agent",
-                              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-                              "Chrome/131.0.0.0 Safari/537.36"},
-                             {"Accept", "application/json,text/html;q=0.9,*/*;q=0.8"},
-                             {"Accept-Language", "en-US,en;q=0.9"}},
-                 cpr::Timeout{20000});
+    const cpr::Response response = cpr::Get(
+        cpr::Url{url},
+        cpr::Header{{"User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                                   "Chrome/131.0.0.0 Safari/537.36"},
+                    {"Accept", "application/json,text/html;q=0.9,*/*;q=0.8"},
+                    {"Accept-Language", "en-US,en;q=0.9"}},
+        cpr::Timeout{20000});
     if (response.status_code != 200)
     {
         error = "HTTP " + std::to_string(response.status_code);
@@ -2551,8 +2550,8 @@ std::string browser_tab_name(const std::string& title)
     name.reserve(title.size());
     for (const char c : title)
     {
-        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' ||
-            c == '|' || c == '\n' || c == '\r' || c == '\t')
+        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' ||
+            c == '\n' || c == '\r' || c == '\t')
             name.push_back('_');
         else
             name.push_back(c);
@@ -2638,8 +2637,7 @@ std::vector<browser_script_t> browser_parse_scriptblox(const std::string& body, 
     return out;
 }
 
-std::vector<browser_script_t> browser_fetch(const std::string& query, int page, std::string& error,
-                                            int& total_pages)
+std::vector<browser_script_t> browser_fetch(const std::string& query, int page, std::string& error, int& total_pages)
 {
     total_pages = 1;
     std::string body;
@@ -2647,8 +2645,8 @@ std::vector<browser_script_t> browser_fetch(const std::string& query, int page, 
     if (query.empty())
         url = "https://scriptblox.com/api/script/fetch?page=" + std::to_string(page);
     else
-        url = "https://scriptblox.com/api/script/search?q=" + browser_url_encode(query) + "&page=" +
-              std::to_string(page) + "&mode=free";
+        url = "https://scriptblox.com/api/script/search?q=" + browser_url_encode(query) +
+              "&page=" + std::to_string(page) + "&mode=free";
     if (!browser_http_get(url, body, error))
         return {};
     return browser_parse_scriptblox(body, error, total_pages);
@@ -2670,35 +2668,38 @@ void browser_start_search(std::string query)
         state.total_pages = 1;
     }
 
-    std::thread([query = std::move(query), generation]() {
-        std::string error;
-        int total_pages = 1;
-        std::vector<browser_script_t> items = browser_fetch(query, 1, error, total_pages);
-
-        std::vector<std::string> images;
-        images.reserve(items.size());
-        for (const auto& item : items)
-            if (!item.image_url.empty())
-                images.push_back(item.image_url);
-
-        browser_state_t& state = browser_state();
+    std::thread(
+        [query = std::move(query), generation]()
         {
-            std::lock_guard<std::mutex> lock(state.mutex);
-            if (generation != state.generation)
-                return;
-            state.items = std::move(items);
-            for (const auto& item : state.items)
-                if (!item.slug.empty())
-                    state.seen[item.slug] = true;
-            state.error = std::move(error);
-            state.loading = false;
-            state.next_page = 2;
-            state.total_pages = total_pages;
-        }
+            std::string error;
+            int total_pages = 1;
+            std::vector<browser_script_t> items = browser_fetch(query, 1, error, total_pages);
 
-        if (!images.empty())
-            std::thread([images = std::move(images)]() { browser_fetch_thumbnails(std::move(images)); }).detach();
-    }).detach();
+            std::vector<std::string> images;
+            images.reserve(items.size());
+            for (const auto& item : items)
+                if (!item.image_url.empty())
+                    images.push_back(item.image_url);
+
+            browser_state_t& state = browser_state();
+            {
+                std::lock_guard<std::mutex> lock(state.mutex);
+                if (generation != state.generation)
+                    return;
+                state.items = std::move(items);
+                for (const auto& item : state.items)
+                    if (!item.slug.empty())
+                        state.seen[item.slug] = true;
+                state.error = std::move(error);
+                state.loading = false;
+                state.next_page = 2;
+                state.total_pages = total_pages;
+            }
+
+            if (!images.empty())
+                std::thread([images = std::move(images)]() { browser_fetch_thumbnails(std::move(images)); }).detach();
+        })
+        .detach();
 }
 
 void browser_start_load_more()
@@ -2717,37 +2718,40 @@ void browser_start_load_more()
         page = state.next_page;
     }
 
-    std::thread([query = std::move(query), generation, page]() {
-        std::string error;
-        int total_pages = 1;
-        std::vector<browser_script_t> fetched = browser_fetch(query, page, error, total_pages);
-
-        std::vector<std::string> images;
-        browser_state_t& state = browser_state();
+    std::thread(
+        [query = std::move(query), generation, page]()
         {
-            std::lock_guard<std::mutex> lock(state.mutex);
-            if (generation != state.generation)
-                return;
-            for (auto& item : fetched)
-            {
-                if (!item.slug.empty() && state.seen.find(item.slug) != state.seen.end())
-                    continue;
-                if (!item.slug.empty())
-                    state.seen[item.slug] = true;
-                if (!item.image_url.empty())
-                    images.push_back(item.image_url);
-                state.items.push_back(std::move(item));
-            }
-            state.next_page = page + 1;
-            state.total_pages = total_pages;
-            if (state.items.empty() && !error.empty())
-                state.error = std::move(error);
-            state.loading = false;
-        }
+            std::string error;
+            int total_pages = 1;
+            std::vector<browser_script_t> fetched = browser_fetch(query, page, error, total_pages);
 
-        if (!images.empty())
-            std::thread([images = std::move(images)]() { browser_fetch_thumbnails(std::move(images)); }).detach();
-    }).detach();
+            std::vector<std::string> images;
+            browser_state_t& state = browser_state();
+            {
+                std::lock_guard<std::mutex> lock(state.mutex);
+                if (generation != state.generation)
+                    return;
+                for (auto& item : fetched)
+                {
+                    if (!item.slug.empty() && state.seen.find(item.slug) != state.seen.end())
+                        continue;
+                    if (!item.slug.empty())
+                        state.seen[item.slug] = true;
+                    if (!item.image_url.empty())
+                        images.push_back(item.image_url);
+                    state.items.push_back(std::move(item));
+                }
+                state.next_page = page + 1;
+                state.total_pages = total_pages;
+                if (state.items.empty() && !error.empty())
+                    state.error = std::move(error);
+                state.loading = false;
+            }
+
+            if (!images.empty())
+                std::thread([images = std::move(images)]() { browser_fetch_thumbnails(std::move(images)); }).detach();
+        })
+        .detach();
 }
 
 float browser_badge(ImDrawList* dl, ImVec2 pos, const char* text, ImU32 fg, ImU32 bg, float scale)
@@ -3389,8 +3393,8 @@ void module::core::graphics::ui::c_ui::draw()
                     chip_x += chip_w + 6.0f * scale;
                 }
 
-                bdl->AddLine(ImVec2(b_org.x, b_org.y + tabstrip_h),
-                             ImVec2(b_org.x + main_w, b_org.y + tabstrip_h), kBorder, 1.0f);
+                bdl->AddLine(ImVec2(b_org.x, b_org.y + tabstrip_h), ImVec2(b_org.x + main_w, b_org.y + tabstrip_h),
+                             kBorder, 1.0f);
                 bdl->AddLine(ImVec2(b_org.x, b_org.y + tabstrip_h + filter_row_h),
                              ImVec2(b_org.x + main_w, b_org.y + tabstrip_h + filter_row_h), kBorder, 1.0f);
 
@@ -3427,13 +3431,18 @@ void module::core::graphics::ui::c_ui::draw()
                     }
                     const float avail_w = GetContentRegionAvail().x;
 
-                    auto passes_filter = [&](const browser_script_t& item) {
+                    auto passes_filter = [&](const browser_script_t& item)
+                    {
                         switch (browser_filter)
                         {
-                        case 1: return item.keyless;
-                        case 2: return item.verified;
-                        case 3: return item.key;
-                        default: return true;
+                        case 1:
+                            return item.keyless;
+                        case 2:
+                            return item.verified;
+                        case 3:
+                            return item.key;
+                        default:
+                            return true;
                         }
                     };
 
@@ -3570,8 +3579,7 @@ void module::core::graphics::ui::c_ui::draw()
                                 {
                                     ldl->PushClipRect(ImVec2(text_x, title_y + 17.0f * scale),
                                                       ImVec2(e.x - 10.0f * scale, title_y + 34.0f * scale), true);
-                                    ldl->AddText(ImVec2(text_x, title_y + 17.0f * scale), kTextSecondary,
-                                                 meta.c_str());
+                                    ldl->AddText(ImVec2(text_x, title_y + 17.0f * scale), kTextSecondary, meta.c_str());
                                     ldl->PopClipRect();
                                 }
 
