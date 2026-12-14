@@ -10,21 +10,35 @@
 
 namespace
 {
+struct PooledHttpClient
+{
+    std::unique_ptr<httplib::Client> client;
+    std::chrono::steady_clock::time_point lastUsed;
+};
+
 std::mutex g_HttpPoolMutex;
-std::unordered_map<std::string, std::vector<std::unique_ptr<httplib::Client>>> g_HttpClientPool;
+std::unordered_map<std::string, std::vector<PooledHttpClient>> g_HttpClientPool;
 constexpr size_t kMaxPooledClientsPerHost = 4;
+constexpr auto kMaxPooledClientIdle = std::chrono::seconds(5);
 
 std::unique_ptr<httplib::Client> AcquireHttpClient(const std::string& scheme_host, bool isHttps, bool& reused)
 {
     {
         std::lock_guard<std::mutex> lock(g_HttpPoolMutex);
         auto it = g_HttpClientPool.find(scheme_host);
-        if (it != g_HttpClientPool.end() && !it->second.empty())
+        if (it != g_HttpClientPool.end())
         {
-            auto cli = std::move(it->second.back());
-            it->second.pop_back();
-            reused = true;
-            return cli;
+            const auto now = std::chrono::steady_clock::now();
+            while (!it->second.empty())
+            {
+                auto entry = std::move(it->second.back());
+                it->second.pop_back();
+                if (entry.client && entry.client->is_socket_open() && (now - entry.lastUsed) <= kMaxPooledClientIdle)
+                {
+                    reused = true;
+                    return std::move(entry.client);
+                }
+            }
         }
     }
 
@@ -49,7 +63,7 @@ void ReleaseHttpClient(const std::string& scheme_host, std::unique_ptr<httplib::
     std::lock_guard<std::mutex> lock(g_HttpPoolMutex);
     auto& bucket = g_HttpClientPool[scheme_host];
     if (bucket.size() < kMaxPooledClientsPerHost)
-        bucket.push_back(std::move(cli));
+        bucket.push_back({std::move(cli), std::chrono::steady_clock::now()});
 }
 
 bool IsLuarmorUrl(const std::string& url)

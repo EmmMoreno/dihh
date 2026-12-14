@@ -679,9 +679,16 @@ void InitializeHook(uintptr_t Peer)
     current_vftable = new_vftable;
     RakPeer_instance = RakPeer;
     original_raknet_send = reinterpret_cast<send_fn_t>(original_vftable[Offsets::Raknet::idx_Send]);
-    original_raknet_receive = reinterpret_cast<receive_fn_t>(original_vftable[Offsets::Raknet::idx_Receive]);
     new_vftable[Offsets::Raknet::idx_Send] = reinterpret_cast<void*>(&rakpeerSendSharedHook);
-    new_vftable[Offsets::Raknet::idx_Receive] = reinterpret_cast<void*>(&rakpeerReceiveHook);
+    if (Offsets::Raknet::idx_Receive != Offsets::Raknet::idx_Send && Offsets::Raknet::idx_Receive < slotCount)
+    {
+        original_raknet_receive = reinterpret_cast<receive_fn_t>(original_vftable[Offsets::Raknet::idx_Receive]);
+        new_vftable[Offsets::Raknet::idx_Receive] = reinterpret_cast<void*>(&rakpeerReceiveHook);
+    }
+    else
+    {
+        original_raknet_receive = nullptr;
+    }
     *reinterpret_cast<void***>(RakPeer) = new_vftable;
     hooked = true;
     OutputDebugStringA("[Raknet] hook installed");
