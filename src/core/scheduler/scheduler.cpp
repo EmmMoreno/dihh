@@ -494,8 +494,8 @@ static bool TryDumpLuaStateStack(uintptr_t cand, char* out, size_t outSize)
                 if (v->tt == LUA_TNUMBER)
                     pos += static_cast<size_t>(snprintf(out + pos, outSize - pos, "%.4g,", v->value.n));
                 else if (v->tt == LUA_TSTRING && v->value.gc && CheckMemory(reinterpret_cast<uintptr_t>(v->value.gc)))
-                    pos += static_cast<size_t>(
-                        snprintf(out + pos, outSize - pos, "\"%.16s\",", getstr(reinterpret_cast<TString*>(v->value.gc))));
+                    pos += static_cast<size_t>(snprintf(out + pos, outSize - pos, "\"%.16s\",",
+                                                        getstr(reinterpret_cast<TString*>(v->value.gc))));
                 else
                     pos += static_cast<size_t>(snprintf(out + pos, outSize - pos, "t%d,", v->tt));
             }
@@ -714,7 +714,8 @@ static void StartHangWatchdogOnce()
                                                 tRip2 = static_cast<uintptr_t>(tctx2.Rip);
                                                 char tDesc2[128]{};
                                                 DescribeAddress(tRip2, tDesc2, sizeof(tDesc2));
-                                                LOGF("Watchdog", "  Thread tid=%lu rip1=%s rip2=%s [%s] moduleStack=[%s]",
+                                                LOGF("Watchdog",
+                                                     "  Thread tid=%lu rip1=%s rip2=%s [%s] moduleStack=[%s]",
                                                      static_cast<unsigned long>(te.th32ThreadID), tDesc, tDesc2,
                                                      (tRip == tRip2) ? "STUCK/BLOCKED" : "SPINNING", modHits);
                                                 DumpLuaStackFromContext(tctx2, te.th32ThreadID);

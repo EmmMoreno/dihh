@@ -2487,7 +2487,8 @@ inline int getfenv(lua_State* L)
             lua_setsafeenv(L, -1, false);
             return 1;
         }
-        bool useClosureEnv = fn && ((!directArg && HardenedErrorFrames.contains(fn)) || IsInstanceMetamethodFunction(fn->c.f));
+        bool useClosureEnv =
+            fn && ((!directArg && HardenedErrorFrames.contains(fn)) || IsInstanceMetamethodFunction(fn->c.f));
         if (!useClosureEnv && fn)
         {
             std::shared_lock<std::shared_mutex> lk(HookRecordsMutex);
