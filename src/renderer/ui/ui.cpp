@@ -7,15 +7,18 @@
 #include "core/module_info.hpp"
 #include "core/scheduler/scheduler.hpp"
 #include "core/updater/updater.hpp"
+#include "client/env/libs/drawing/drawing.hpp"
 #include "renderer/anti_afk.hpp"
 #include "renderer/graphics.hpp"
 
 #include <Windows.h>
 
 #include <commdlg.h>
+#include <cpr/cpr.h>
 #include <imgui/addons/imgui_notify.h>
 #include <imgui/imgui.h>
 #include <imgui/imgui_internal.h>
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -2159,7 +2162,9 @@ enum class vec_icon
     folder,
     save,
     plug,
-    search
+    search,
+    browse,
+    refresh
 };
 
 void draw_vec_icon(ImDrawList* dl, vec_icon icon, ImVec2 c, float s, ImU32 col)
@@ -2248,6 +2253,31 @@ void draw_vec_icon(ImDrawList* dl, vec_icon icon, ImVec2 c, float s, ImU32 col)
         dl->AddCircle(ImVec2(c.x - h * 0.18f, c.y - h * 0.18f), h * 0.52f, col, 16, 1.8f);
         dl->AddLine(ImVec2(c.x + h * 0.22f, c.y + h * 0.22f), ImVec2(c.x + h * 0.75f, c.y + h * 0.75f), col, 1.9f);
         break;
+    case vec_icon::browse:
+    {
+        dl->AddCircle(c, h * 0.84f, col, 24, 1.4f);
+        dl->AddLine(ImVec2(c.x - h * 0.84f, c.y), ImVec2(c.x + h * 0.84f, c.y), col, 1.3f);
+        ImVec2 pts[25];
+        for (int i = 0; i <= 24; ++i)
+        {
+            const float a = static_cast<float>(i) * 6.2831853f / 24.0f;
+            pts[i] = ImVec2(c.x + std::cos(a) * h * 0.36f, c.y + std::sin(a) * h * 0.84f);
+        }
+        dl->AddPolyline(pts, 25, col, 0, 1.3f);
+        break;
+    }
+    case vec_icon::refresh:
+    {
+        const float r = h * 0.66f;
+        dl->PathArcTo(c, r, 0.7f, 5.5f, 24);
+        dl->PathStroke(col, 0, 1.5f);
+        const float a = 5.5f;
+        const ImVec2 tip(c.x + std::cos(a) * r, c.y + std::sin(a) * r);
+        const ImVec2 t1(tip.x - std::cos(a - 0.5f) * h * 0.36f, tip.y - std::sin(a - 0.5f) * h * 0.36f);
+        const ImVec2 t2(tip.x - std::cos(a + 0.5f) * h * 0.36f, tip.y - std::sin(a + 0.5f) * h * 0.36f);
+        dl->AddTriangleFilled(tip, t1, t2, col);
+        break;
+    }
     }
 }
 
@@ -2332,6 +2362,426 @@ std::vector<explorer_entry_t> collect_explorer_scripts()
         out.push_back({script_labels[i], script_sources[i], {}});
     return out;
 }
+
+// ── Script browser (ScriptBlox) ─────────────────────────────────────────────
+// Provider queries run on detached worker threads; results are published into
+// a mutex-guarded snapshot that the render thread copies once per frame.
+struct browser_script_t
+{
+    std::string title;
+    std::string game;
+    std::string author;
+    std::string slug;
+    std::string source;
+    std::string image_url;
+    int views = 0;
+    int likes = 0;
+    bool verified = false;
+    bool key = false;
+    bool keyless = false;
+    bool patched = false;
+};
+
+struct browser_state_t
+{
+    std::mutex mutex;
+    std::vector<browser_script_t> items;
+    bool loading = false;
+    std::string error;
+    unsigned long long generation = 0;
+    std::string query;
+    int next_page = 1;
+    int total_pages = 1;
+    std::unordered_map<std::string, bool> seen;
+};
+
+browser_state_t& browser_state()
+{
+    static browser_state_t state;
+    return state;
+}
+
+std::string browser_url_encode(const std::string& value)
+{
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(value.size() * 3);
+    for (const unsigned char c : value)
+    {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+            c == '.' || c == '~')
+            out.push_back(static_cast<char>(c));
+        else
+        {
+            out.push_back('%');
+            out.push_back(hex[c >> 4]);
+            out.push_back(hex[c & 0x0F]);
+        }
+    }
+    return out;
+}
+
+bool browser_http_get(const std::string& url, std::string& body, std::string& error)
+{
+    const cpr::Response response =
+        cpr::Get(cpr::Url{url},
+                 cpr::Header{{"User-Agent",
+                              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                              "Chrome/131.0.0.0 Safari/537.36"},
+                             {"Accept", "application/json,text/html;q=0.9,*/*;q=0.8"},
+                             {"Accept-Language", "en-US,en;q=0.9"}},
+                 cpr::Timeout{20000});
+    if (response.status_code != 200)
+    {
+        error = "HTTP " + std::to_string(response.status_code);
+        return false;
+    }
+    body = response.text;
+    return true;
+}
+
+struct browser_thumb_t
+{
+    void* srv = nullptr;
+    int width = 0;
+    int height = 0;
+    int state = 0; // 1 = loading, 2 = ready, 3 = failed
+};
+
+std::mutex& browser_thumb_mutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::unordered_map<std::string, browser_thumb_t>& browser_thumbs()
+{
+    static std::unordered_map<std::string, browser_thumb_t> cache;
+    return cache;
+}
+
+bool browser_thumb_ready(const std::string& url, void*& srv)
+{
+    if (url.empty())
+        return false;
+    std::lock_guard<std::mutex> lock(browser_thumb_mutex());
+    const auto it = browser_thumbs().find(url);
+    if (it == browser_thumbs().end() || it->second.state != 2 || !it->second.srv)
+        return false;
+    srv = it->second.srv;
+    return true;
+}
+
+void browser_fetch_thumbnails(std::vector<std::string> urls)
+{
+    for (const std::string& url : urls)
+    {
+        {
+            std::lock_guard<std::mutex> lock(browser_thumb_mutex());
+            if (browser_thumbs().size() >= 120)
+                break;
+            const auto inserted = browser_thumbs().emplace(url, browser_thumb_t{});
+            if (!inserted.second)
+                continue;
+            inserted.first->second.state = 1;
+        }
+
+        std::string body;
+        std::string error;
+        void* srv = nullptr;
+        int width = 0;
+        int height = 0;
+        if (browser_http_get(url, body, error) && !body.empty() && Drawing::g_UploadImageFn)
+            srv = Drawing::g_UploadImageFn(body.data(), body.size(), &width, &height);
+
+        std::lock_guard<std::mutex> lock(browser_thumb_mutex());
+        const auto it = browser_thumbs().find(url);
+        if (it == browser_thumbs().end())
+        {
+            if (srv && Drawing::g_ReleaseImageFn)
+                Drawing::g_ReleaseImageFn(srv);
+            continue;
+        }
+        it->second.srv = srv;
+        it->second.width = width;
+        it->second.height = height;
+        it->second.state = srv ? 2 : 3;
+    }
+}
+
+std::string browser_json_string(const nlohmann::json& object, const char* key)
+{
+    const auto it = object.find(key);
+    if (it == object.end() || !it->is_string())
+        return {};
+    return it->get<std::string>();
+}
+
+int browser_json_int(const nlohmann::json& object, const char* key)
+{
+    const auto it = object.find(key);
+    if (it == object.end() || !it->is_number())
+        return 0;
+    return it->get<int>();
+}
+
+bool browser_json_bool(const nlohmann::json& object, const char* key)
+{
+    const auto it = object.find(key);
+    if (it == object.end() || !it->is_boolean())
+        return false;
+    return it->get<bool>();
+}
+
+std::string browser_count_label(int value)
+{
+    char buffer[32];
+    if (value >= 1000000)
+        snprintf(buffer, sizeof(buffer), "%.1fM", static_cast<double>(value) / 1000000.0);
+    else if (value >= 1000)
+        snprintf(buffer, sizeof(buffer), "%.1fK", static_cast<double>(value) / 1000.0);
+    else
+        snprintf(buffer, sizeof(buffer), "%d", value);
+    return buffer;
+}
+
+std::string browser_tab_name(const std::string& title)
+{
+    std::string name;
+    name.reserve(title.size());
+    for (const char c : title)
+    {
+        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' ||
+            c == '|' || c == '\n' || c == '\r' || c == '\t')
+            name.push_back('_');
+        else
+            name.push_back(c);
+        if (name.size() >= 48)
+            break;
+    }
+    while (!name.empty() && name.back() == ' ')
+        name.pop_back();
+    if (name.empty())
+        name = "script";
+    return name + ".lua";
+}
+
+std::vector<browser_script_t> browser_parse_scriptblox(const std::string& body, std::string& error, int& total_pages)
+{
+    total_pages = 1;
+    const nlohmann::json root = nlohmann::json::parse(body, nullptr, false);
+    if (root.is_discarded())
+    {
+        error = "Invalid ScriptBlox response";
+        return {};
+    }
+
+    const auto result = root.find("result");
+    if (result == root.end() || !result->is_object())
+    {
+        error = "ScriptBlox returned no results";
+        return {};
+    }
+    const auto scripts = result->find("scripts");
+    if (scripts == result->end() || !scripts->is_array())
+    {
+        error = "ScriptBlox returned no results";
+        return {};
+    }
+
+    const auto total = result->find("totalPages");
+    if (total != result->end() && total->is_number())
+        total_pages = (std::max)(1, total->get<int>());
+
+    std::vector<browser_script_t> out;
+    out.reserve(scripts->size());
+    for (const auto& item : *scripts)
+    {
+        if (!item.is_object())
+            continue;
+        browser_script_t script;
+        script.title = browser_json_string(item, "title");
+        if (script.title.empty())
+            script.title = "Untitled";
+        script.slug = browser_json_string(item, "slug");
+        const auto game = item.find("game");
+        if (game != item.end() && game->is_object())
+            script.game = browser_json_string(*game, "name");
+        script.views = browser_json_int(item, "views");
+        script.likes = browser_json_int(item, "likeCount");
+        script.verified = browser_json_bool(item, "verified");
+        script.key = browser_json_bool(item, "key");
+        script.patched = browser_json_bool(item, "isPatched");
+        script.keyless = browser_json_bool(item, "keyless") || !script.key;
+        script.source = browser_json_string(item, "script");
+
+        std::string image = browser_json_string(item, "image");
+        if (image.empty() && game != item.end() && game->is_object())
+            image = browser_json_string(*game, "imageUrl");
+        if (!image.empty())
+        {
+            if (image.rfind("http", 0) == 0)
+                script.image_url = image;
+            else if (image[0] == '/')
+                script.image_url = "https://scriptblox.com" + image;
+            else
+                script.image_url = "https://scriptblox.com/" + image;
+        }
+
+        const auto credits = item.find("credits");
+        if (credits != item.end() && credits->is_array() && !credits->empty() && (*credits)[0].is_string())
+            script.author = (*credits)[0].get<std::string>();
+        if (script.source.empty() && !script.slug.empty())
+            script.source = "loadstring(game:HttpGet(\"https://scriptblox.com/raw/" + script.slug + "\"))()";
+        out.push_back(std::move(script));
+    }
+    return out;
+}
+
+std::vector<browser_script_t> browser_fetch(const std::string& query, int page, std::string& error,
+                                            int& total_pages)
+{
+    total_pages = 1;
+    std::string body;
+    std::string url;
+    if (query.empty())
+        url = "https://scriptblox.com/api/script/fetch?page=" + std::to_string(page);
+    else
+        url = "https://scriptblox.com/api/script/search?q=" + browser_url_encode(query) + "&page=" +
+              std::to_string(page) + "&mode=free";
+    if (!browser_http_get(url, body, error))
+        return {};
+    return browser_parse_scriptblox(body, error, total_pages);
+}
+
+void browser_start_search(std::string query)
+{
+    browser_state_t& state = browser_state();
+    unsigned long long generation = 0;
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        generation = ++state.generation;
+        state.loading = true;
+        state.error.clear();
+        state.items.clear();
+        state.seen.clear();
+        state.query = query;
+        state.next_page = 1;
+        state.total_pages = 1;
+    }
+
+    std::thread([query = std::move(query), generation]() {
+        std::string error;
+        int total_pages = 1;
+        std::vector<browser_script_t> items = browser_fetch(query, 1, error, total_pages);
+
+        std::vector<std::string> images;
+        images.reserve(items.size());
+        for (const auto& item : items)
+            if (!item.image_url.empty())
+                images.push_back(item.image_url);
+
+        browser_state_t& state = browser_state();
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            if (generation != state.generation)
+                return;
+            state.items = std::move(items);
+            for (const auto& item : state.items)
+                if (!item.slug.empty())
+                    state.seen[item.slug] = true;
+            state.error = std::move(error);
+            state.loading = false;
+            state.next_page = 2;
+            state.total_pages = total_pages;
+        }
+
+        if (!images.empty())
+            std::thread([images = std::move(images)]() { browser_fetch_thumbnails(std::move(images)); }).detach();
+    }).detach();
+}
+
+void browser_start_load_more()
+{
+    browser_state_t& state = browser_state();
+    std::string query;
+    unsigned long long generation = 0;
+    int page = 1;
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (state.loading || state.next_page > state.total_pages)
+            return;
+        state.loading = true;
+        query = state.query;
+        generation = state.generation;
+        page = state.next_page;
+    }
+
+    std::thread([query = std::move(query), generation, page]() {
+        std::string error;
+        int total_pages = 1;
+        std::vector<browser_script_t> fetched = browser_fetch(query, page, error, total_pages);
+
+        std::vector<std::string> images;
+        browser_state_t& state = browser_state();
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            if (generation != state.generation)
+                return;
+            for (auto& item : fetched)
+            {
+                if (!item.slug.empty() && state.seen.find(item.slug) != state.seen.end())
+                    continue;
+                if (!item.slug.empty())
+                    state.seen[item.slug] = true;
+                if (!item.image_url.empty())
+                    images.push_back(item.image_url);
+                state.items.push_back(std::move(item));
+            }
+            state.next_page = page + 1;
+            state.total_pages = total_pages;
+            if (state.items.empty() && !error.empty())
+                state.error = std::move(error);
+            state.loading = false;
+        }
+
+        if (!images.empty())
+            std::thread([images = std::move(images)]() { browser_fetch_thumbnails(std::move(images)); }).detach();
+    }).detach();
+}
+
+float browser_badge(ImDrawList* dl, ImVec2 pos, const char* text, ImU32 fg, ImU32 bg, float scale)
+{
+    const ImVec2 size = ImGui::CalcTextSize(text);
+    const float h = 17.0f * scale;
+    const float w = size.x + 12.0f * scale;
+    dl->AddRectFilled(pos, ImVec2(pos.x + w, pos.y + h), bg, 4.0f);
+    dl->AddText(ImVec2(pos.x + 6.0f * scale, pos.y + (h - size.y) * 0.5f), fg, text);
+    return w + 5.0f * scale;
+}
+
+bool browser_button(const char* id, const char* label, float w, float h, bool primary, bool enabled = true)
+{
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const bool clicked = ImGui::InvisibleButton(id, ImVec2(w, h));
+    const bool hovered = ImGui::IsItemHovered() && enabled;
+
+    if (primary)
+        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h),
+                          !enabled ? kBgPrimary : (hovered ? IM_COL32(74, 142, 235, 255) : IM_COL32(54, 118, 214, 255)),
+                          5.0f);
+    else
+    {
+        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hovered ? kBgHover : kBgActive, 5.0f);
+        dl->AddRect(p, ImVec2(p.x + w, p.y + h), hovered ? kBorderStrong : kBorder, 5.0f);
+    }
+
+    const ImVec2 text = ImGui::CalcTextSize(label);
+    dl->AddText(ImVec2(p.x + (w - text.x) * 0.5f, p.y + (h - text.y) * 0.5f),
+                enabled ? IM_COL32(255, 255, 255, 255) : kTextMuted, label);
+    return clicked && enabled;
+}
 } // namespace
 
 void module::core::graphics::ui::c_ui::draw()
@@ -2349,10 +2799,13 @@ void module::core::graphics::ui::c_ui::draw()
             add_tab(f.name, f.content);
     }
 
-    static int active_view = 0; // 0 = Editor, 1 = Output, 2 = Settings
+    static int active_view = 0; // 0 = Editor, 1 = Output, 2 = Settings, 3 = Script Browser
     static bool auto_scroll = true;
     static char log_filter[64] = "";
     static char explorer_filter[64] = "";
+    static char browser_query[128] = "";
+    static bool browser_loaded = false;
+    static bool browser_scroll_reset = false;
     static std::vector<explorer_entry_t> cached_scripts;
     static auto last_scan = std::chrono::steady_clock::time_point{};
 
@@ -2424,9 +2877,9 @@ void module::core::graphics::ui::c_ui::draw()
                             IM_COL32(110, 220, 145, 255), update_status.c_str());
             }
 
-            // Center nav using Hugeicons atlas (Editor, Output, Settings)
+            // Center nav using Hugeicons atlas (Editor, Output, Scripts, Settings)
             const float nav_gap = 4.0f * scale;
-            const float nav_total = btn_sz * 3.0f + nav_gap * 2.0f;
+            const float nav_total = btn_sz * 4.0f + nav_gap * 3.0f;
             const float nav_x = origin.x + (size.x - nav_total) * 0.5f;
 
             SetCursorScreenPos(ImVec2(nav_x, btn_y));
@@ -2436,6 +2889,9 @@ void module::core::graphics::ui::c_ui::draw()
             if (atlas_square_btn("##nav_output", ICON_TERMINAL, btn_sz, active_view == 1, "Output"))
                 active_view = 1;
             SetCursorScreenPos(ImVec2(nav_x + (btn_sz + nav_gap) * 2.0f, btn_y));
+            if (icon_square_btn("##nav_scripts", vec_icon::browse, btn_sz, active_view == 3, "Script Browser"))
+                active_view = 3;
+            SetCursorScreenPos(ImVec2(nav_x + (btn_sz + nav_gap) * 3.0f, btn_y));
             if (atlas_square_btn("##nav_settings", ICON_SETTINGS, btn_sz, active_view == 2, "Settings"))
                 active_view = 2;
 
@@ -2694,7 +3150,7 @@ void module::core::graphics::ui::c_ui::draw()
                 PopStyleColor(3);
                 PopStyleVar(2);
             }
-            else
+            else if (active_view == 2)
             {
                 // Settings View
                 PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f * scale, 18.0f * scale));
@@ -2860,6 +3316,349 @@ void module::core::graphics::ui::c_ui::draw()
                 }
                 EndChild();
                 PopStyleVar();
+            }
+            else
+            {
+                // ── Script Browser (ScriptBlox) ──
+                static int browser_filter = 0; // 0 = All, 1 = Keyless, 2 = Verified, 3 = Key System
+                const float bpad = 12.0f * scale;
+                ImDrawList* bdl = GetWindowDrawList();
+                const ImVec2 b_org = GetWindowPos();
+
+                // Search + refresh
+                const float control_h = 26.0f * scale;
+                const float control_y = b_org.y + (tabstrip_h - control_h) * 0.5f;
+                const float refresh_sz = control_h;
+                const float refresh_x = b_org.x + main_w - bpad - refresh_sz;
+                const float search_x = b_org.x + bpad;
+                const float search_w = ImMax(120.0f * scale, refresh_x - 8.0f * scale - search_x);
+                SetCursorScreenPos(ImVec2(search_x, b_org.y + (tabstrip_h - 24.0f * scale) * 0.5f));
+                SetNextItemWidth(search_w);
+                const bool submit = InputTextWithHint("##browser_search", "Search ScriptBlox...", browser_query,
+                                                      sizeof(browser_query), ImGuiInputTextFlags_EnterReturnsTrue);
+
+                SetCursorScreenPos(ImVec2(refresh_x, control_y));
+                const bool refresh_clicked =
+                    icon_square_btn("##browser_refresh", vec_icon::refresh, refresh_sz, false, "Refresh", false);
+
+                if (!browser_loaded)
+                {
+                    browser_loaded = true;
+                    browser_scroll_reset = true;
+                    browser_start_search(browser_query);
+                }
+                if (submit)
+                {
+                    browser_scroll_reset = true;
+                    browser_start_search(browser_query);
+                }
+                else if (refresh_clicked)
+                {
+                    browser_scroll_reset = true;
+                    browser_start_search(browser_query);
+                }
+
+                // Filter chips row
+                const float filter_row_h = 30.0f * scale;
+                const float chip_h = 22.0f * scale;
+                const float chip_y = b_org.y + tabstrip_h + (filter_row_h - chip_h) * 0.5f;
+                const char* filter_labels[4] = {"All", "Keyless", "Verified", "Key System"};
+                float chip_x = b_org.x + bpad;
+                for (int f = 0; f < 4; ++f)
+                {
+                    const ImVec2 label = CalcTextSize(filter_labels[f]);
+                    const float chip_w = label.x + 20.0f * scale;
+                    SetCursorScreenPos(ImVec2(chip_x, chip_y));
+                    char chip_id[32];
+                    snprintf(chip_id, sizeof(chip_id), "##browser_filter_%d", f);
+                    const bool clicked = InvisibleButton(chip_id, ImVec2(chip_w, chip_h));
+                    const bool hovered = IsItemHovered();
+                    const bool active = browser_filter == f;
+                    bdl->AddRectFilled(ImVec2(chip_x, chip_y), ImVec2(chip_x + chip_w, chip_y + chip_h),
+                                       active ? IM_COL32(36, 42, 54, 255) : (hovered ? kBgHover : kBgSurface), 11.0f);
+                    bdl->AddRect(ImVec2(chip_x, chip_y), ImVec2(chip_x + chip_w, chip_y + chip_h),
+                                 active ? IM_COL32(72, 84, 104, 255) : kBorder, 11.0f);
+                    bdl->AddText(ImVec2(chip_x + (chip_w - label.x) * 0.5f, chip_y + (chip_h - label.y) * 0.5f),
+                                 active ? kTextPrimary : kTextSecondary, filter_labels[f]);
+                    if (clicked && browser_filter != f)
+                    {
+                        browser_filter = f;
+                        browser_scroll_reset = true;
+                        browser_start_search(browser_query);
+                    }
+                    chip_x += chip_w + 6.0f * scale;
+                }
+
+                bdl->AddLine(ImVec2(b_org.x, b_org.y + tabstrip_h),
+                             ImVec2(b_org.x + main_w, b_org.y + tabstrip_h), kBorder, 1.0f);
+                bdl->AddLine(ImVec2(b_org.x, b_org.y + tabstrip_h + filter_row_h),
+                             ImVec2(b_org.x + main_w, b_org.y + tabstrip_h + filter_row_h), kBorder, 1.0f);
+
+                browser_state_t& bstate = browser_state();
+                std::vector<browser_script_t> items;
+                bool loading = false;
+                std::string error;
+                int next_page = 1;
+                int total_pages = 1;
+                {
+                    std::lock_guard<std::mutex> lock(bstate.mutex);
+                    items = bstate.items;
+                    loading = bstate.loading;
+                    error = bstate.error;
+                    next_page = bstate.next_page;
+                    total_pages = bstate.total_pages;
+                }
+
+                const float list_top = b_org.y + tabstrip_h + filter_row_h + 1.0f;
+                SetCursorScreenPos(ImVec2(b_org.x, list_top));
+                PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(bpad, 10.0f * scale));
+                PushStyleVar(ImGuiStyleVar_ScrollbarSize, 10.0f * scale);
+                PushStyleColor(ImGuiCol_ScrollbarBg, ImVec4(0.03f, 0.03f, 0.04f, 1.0f));
+                PushStyleColor(ImGuiCol_ScrollbarGrab, ImVec4(0.24f, 0.25f, 0.29f, 1.0f));
+                PushStyleColor(ImGuiCol_ScrollbarGrabHovered, ImVec4(0.36f, 0.38f, 0.44f, 1.0f));
+                BeginChild("##browser_scroll", ImVec2(main_w, body_h - tabstrip_h - filter_row_h - 3.0f), false,
+                           ImGuiWindowFlags_AlwaysUseWindowPadding);
+                {
+                    ImDrawList* ldl = GetWindowDrawList();
+                    if (browser_scroll_reset)
+                    {
+                        SetScrollY(0.0f);
+                        browser_scroll_reset = false;
+                    }
+                    const float avail_w = GetContentRegionAvail().x;
+
+                    auto passes_filter = [&](const browser_script_t& item) {
+                        switch (browser_filter)
+                        {
+                        case 1: return item.keyless;
+                        case 2: return item.verified;
+                        case 3: return item.key;
+                        default: return true;
+                        }
+                    };
+
+                    std::vector<size_t> visible;
+                    visible.reserve(items.size());
+                    for (size_t i = 0; i < items.size(); ++i)
+                        if (passes_filter(items[i]))
+                            visible.push_back(i);
+
+                    if (loading && items.empty())
+                    {
+                        const int dots = static_cast<int>(GetTime() * 2.0) % 4;
+                        std::string text = "Searching";
+                        text.append(static_cast<size_t>(dots), '.');
+                        TextDisabled("%s", text.c_str());
+                    }
+                    else if (!error.empty() && items.empty())
+                    {
+                        PushStyleColor(ImGuiCol_Text, ImVec4(0.973f, 0.318f, 0.286f, 1.0f));
+                        TextWrapped("%s", error.c_str());
+                        PopStyleColor();
+                        Spacing();
+                        if (Button("Retry", ImVec2(80.0f * scale, 24.0f * scale)))
+                        {
+                            browser_scroll_reset = true;
+                            browser_start_search(browser_query);
+                        }
+                    }
+                    else if (items.empty())
+                    {
+                        TextDisabled("No scripts found. Type a query and press Enter.");
+                    }
+                    else if (visible.empty())
+                    {
+                        TextDisabled("No scripts match this filter.");
+                        Spacing();
+                        if (Button("Clear filter", ImVec2(100.0f * scale, 24.0f * scale)))
+                        {
+                            browser_filter = 0;
+                            browser_scroll_reset = true;
+                            browser_start_search(browser_query);
+                        }
+                        if (next_page <= total_pages)
+                        {
+                            SameLine();
+                            if (Button(loading ? "Loading..." : "Load more", ImVec2(100.0f * scale, 24.0f * scale)) &&
+                                !loading)
+                                browser_start_load_more();
+                        }
+                    }
+                    else
+                    {
+                        char status[96];
+                        snprintf(status, sizeof(status), "%d scripts  ·  ScriptBlox%s",
+                                 static_cast<int>(visible.size()), loading ? "  ·  loading..." : "");
+                        TextDisabled("%s", status);
+                        Spacing();
+
+                        const int cols = avail_w >= 860.0f * scale ? 4 : (avail_w >= 620.0f * scale ? 3 : 2);
+                        const float gap = 10.0f * scale;
+                        const float tile_w = (avail_w - gap * (cols - 1)) / cols;
+                        const float img_pad = 8.0f * scale;
+                        const float img_w = tile_w - img_pad * 2.0f;
+                        const float img_h = img_w * 0.5625f;
+                        const float tile_h = img_h + 90.0f * scale;
+                        const float img_round = 7.0f * scale;
+
+                        const ImVec2 grid_origin = GetCursorScreenPos();
+                        float row_y = grid_origin.y;
+                        for (size_t v = 0; v < visible.size(); v += cols)
+                        {
+                            for (int c = 0; c < cols && v + c < visible.size(); ++c)
+                            {
+                                const size_t i = visible[v + c];
+                                const browser_script_t& item = items[i];
+                                const ImVec2 p(grid_origin.x + c * (tile_w + gap), row_y);
+                                const ImVec2 e(p.x + tile_w, p.y + tile_h);
+                                const bool hovered = IsMouseHoveringRect(p, e) && IsWindowHovered();
+
+                                ldl->AddRectFilled(p, e, hovered ? kBgHover : kBgSurface, 10.0f);
+                                ldl->AddRect(p, e, hovered ? kBorderStrong : kBorder, 10.0f);
+
+                                const ImVec2 img_min(p.x + img_pad, p.y + img_pad);
+                                const ImVec2 img_max(img_min.x + img_w, img_min.y + img_h);
+                                void* srv = nullptr;
+                                if (browser_thumb_ready(item.image_url, srv))
+                                {
+                                    ldl->AddImageRounded(reinterpret_cast<ImTextureID>(srv), img_min, img_max,
+                                                         ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), IM_COL32_WHITE,
+                                                         img_round);
+                                }
+                                else
+                                {
+                                    ldl->AddRectFilled(img_min, img_max, IM_COL32(30, 22, 44, 255), img_round);
+                                    ImFont* mark_src =
+                                        GetIO().Fonts->Fonts.Size > 2 ? GetIO().Fonts->Fonts[2] : GetFont();
+                                    const float mark_sz = 26.0f * scale;
+                                    const ImVec2 mark_dims = mark_src->CalcTextSizeA(mark_sz, FLT_MAX, 0.0f, "S");
+                                    ldl->AddText(mark_src, mark_sz,
+                                                 ImVec2((img_min.x + img_max.x - mark_dims.x) * 0.5f,
+                                                        (img_min.y + img_max.y - mark_dims.y) * 0.5f),
+                                                 IM_COL32(167, 120, 255, 110), "S");
+                                }
+
+                                // Badges over the thumbnail
+                                float badge_x = img_min.x + 7.0f * scale;
+                                const float badge_y = img_max.y - 24.0f * scale;
+                                const ImU32 badge_bg = IM_COL32(10, 12, 16, 220);
+                                if (item.verified)
+                                    badge_x += browser_badge(ldl, ImVec2(badge_x, badge_y), "VERIFIED",
+                                                             IM_COL32(126, 222, 152, 255), badge_bg, scale);
+                                if (item.keyless)
+                                    badge_x += browser_badge(ldl, ImVec2(badge_x, badge_y), "KEYLESS",
+                                                             IM_COL32(130, 190, 255, 255), badge_bg, scale);
+                                if (item.key)
+                                    badge_x += browser_badge(ldl, ImVec2(badge_x, badge_y), "KEY",
+                                                             IM_COL32(240, 190, 110, 255), badge_bg, scale);
+                                if (item.patched)
+                                    badge_x += browser_badge(ldl, ImVec2(badge_x, badge_y), "PATCHED",
+                                                             IM_COL32(250, 120, 112, 255), badge_bg, scale);
+
+                                // Title and game under the thumbnail
+                                const float text_x = p.x + 12.0f * scale;
+                                const float title_y = img_max.y + 8.0f * scale;
+                                ldl->PushClipRect(ImVec2(text_x, title_y + 1.0f * scale),
+                                                  ImVec2(e.x - 10.0f * scale, title_y + 18.0f * scale), true);
+                                ldl->AddText(ImVec2(text_x, title_y), kTextPrimary, item.title.c_str());
+                                ldl->PopClipRect();
+
+                                std::string meta = item.game;
+                                if (meta.empty())
+                                    meta = item.author.empty() ? "" : "@" + item.author;
+                                if (!meta.empty())
+                                {
+                                    ldl->PushClipRect(ImVec2(text_x, title_y + 17.0f * scale),
+                                                      ImVec2(e.x - 10.0f * scale, title_y + 34.0f * scale), true);
+                                    ldl->AddText(ImVec2(text_x, title_y + 17.0f * scale), kTextSecondary,
+                                                 meta.c_str());
+                                    ldl->PopClipRect();
+                                }
+
+                                // Footer: views on the left, Open / Run on the right
+                                const float footer_y = e.y - 30.0f * scale;
+                                const std::string views_text = browser_count_label(item.views) + " views";
+                                ldl->AddText(ImVec2(text_x, footer_y + 4.0f * scale), kTextMuted, views_text.c_str());
+
+                                const float btn_h = 22.0f * scale;
+                                const float btn_w = 50.0f * scale;
+                                const float btn_y = footer_y + 1.0f * scale;
+                                const float run_x = e.x - 10.0f * scale - btn_w;
+                                const float open_x = run_x - 5.0f * scale - btn_w;
+
+                                char open_id[32];
+                                char run_id[32];
+                                snprintf(open_id, sizeof(open_id), "##browser_open_%zu", i);
+                                snprintf(run_id, sizeof(run_id), "##browser_run_%zu", i);
+
+                                SetCursorScreenPos(ImVec2(open_x, btn_y));
+                                if (browser_button(open_id, "Open", btn_w, btn_h, false))
+                                {
+                                    if (item.source.empty())
+                                        queue_toast("Script browser", "Script source is empty");
+                                    else
+                                    {
+                                        add_tab(browser_tab_name(item.title), item.source);
+                                        active_view = 0;
+                                    }
+                                }
+
+                                SetCursorScreenPos(ImVec2(run_x, btn_y));
+                                if (browser_button(run_id, "Run", btn_w, btn_h, true))
+                                {
+                                    if (item.source.empty())
+                                        queue_toast("Script browser", "Script source is empty");
+                                    else
+                                        execute_script(item.source);
+                                }
+                            }
+                            row_y += tile_h + gap;
+                        }
+
+                        // Infinite scroll: fetch the next page when the list nears its end.
+                        const bool can_load_more = next_page <= total_pages;
+                        SetCursorScreenPos(ImVec2(grid_origin.x, row_y));
+                        if (can_load_more)
+                        {
+                            const float lm_w = 120.0f * scale;
+                            const float lm_h = 26.0f * scale;
+                            const ImVec2 lm_p(grid_origin.x + (avail_w - lm_w) * 0.5f, row_y + 2.0f * scale);
+                            if (loading)
+                            {
+                                const char* text = "Loading more...";
+                                const ImVec2 ts = CalcTextSize(text);
+                                ldl->AddText(ImVec2(lm_p.x + (lm_w - ts.x) * 0.5f, lm_p.y + (lm_h - ts.y) * 0.5f),
+                                             kTextMuted, text);
+                            }
+                            else
+                            {
+                                SetCursorScreenPos(lm_p);
+                                if (browser_button("##load_more", "Load more", lm_w, lm_h, false))
+                                    browser_start_load_more();
+                            }
+                            row_y += lm_h + 12.0f * scale;
+                        }
+                        else
+                        {
+                            const char* end_text = "You've reached the end";
+                            const ImVec2 ts = CalcTextSize(end_text);
+                            ldl->AddText(ImVec2(grid_origin.x + (avail_w - ts.x) * 0.5f, row_y + 6.0f * scale),
+                                         kTextMuted, end_text);
+                            row_y += ts.y + 20.0f * scale;
+                        }
+
+                        SetCursorScreenPos(ImVec2(grid_origin.x, row_y));
+                        Dummy(ImVec2(1.0f, 1.0f));
+
+                        const float scroll_max = GetScrollMaxY();
+                        if (!loading && can_load_more && scroll_max > 0.0f &&
+                            GetScrollY() >= scroll_max - 80.0f * scale)
+                            browser_start_load_more();
+                    }
+                }
+                EndChild();
+                PopStyleColor(3);
+                PopStyleVar(2);
             }
         }
         EndChild();
