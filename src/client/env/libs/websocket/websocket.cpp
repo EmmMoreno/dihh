@@ -477,7 +477,7 @@ int send(lua_State* L)
     {
         // Explicit frame type (Madium: binary?: boolean).
         bufferType = lua_toboolean(L, 3) ? WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE
-                                        : WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE;
+                                         : WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE;
     }
     else if (!IsValidUtf8(message, length))
     {

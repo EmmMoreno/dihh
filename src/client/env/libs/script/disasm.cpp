@@ -1,10 +1,9 @@
 #include "client/env/libs/script/disasm.hpp"
 
-#include <Luau/Bytecode.h>
-#include <Luau/BytecodeUtils.h>
-
 #include "core/roblox/offsets/update.hpp"
 
+#include <Luau/Bytecode.h>
+#include <Luau/BytecodeUtils.h>
 #include <lapi.h>
 #include <lobject.h>
 #include <lualib.h>
@@ -523,8 +522,7 @@ std::string DescribeOp(const TValue* k, int sizek, int pc, uint32_t insn, uint32
 
     case LOP_NEWCLASS:
     {
-        std::string out = Reg(a) + " super=" + (b == 0xff ? std::string("none") : Reg(b)) +
-                          ((c & 1) ? " open" : "");
+        std::string out = Reg(a) + " super=" + (b == 0xff ? std::string("none") : Reg(b)) + ((c & 1) ? " open" : "");
         if (hasAux)
             out += " " + ConstantRef(k, sizek, auxInt);
         return out;

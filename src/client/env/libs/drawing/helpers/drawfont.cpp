@@ -2,9 +2,9 @@
 
 #include "client/env/libs/drawing/drawing.hpp"
 
-#include <imgui/backends/imgui_impl_dx11.h>
-
 #include <windows.h>
+
+#include <imgui/backends/imgui_impl_dx11.h>
 
 #include <algorithm>
 #include <cmath>
@@ -47,11 +47,9 @@ bool LooksLikeFont(const void* data, std::size_t len)
     if (!data || len < 12)
         return false;
     const unsigned char* p = static_cast<const unsigned char*>(data);
-    const unsigned int tag =
-        ((unsigned int)p[0] << 24) | ((unsigned int)p[1] << 16) | ((unsigned int)p[2] << 8) | p[3];
+    const unsigned int tag = ((unsigned int)p[0] << 24) | ((unsigned int)p[1] << 16) | ((unsigned int)p[2] << 8) | p[3];
     // TrueType, OpenType/CFF, 'true', font collection, 'typ1'.
-    return tag == 0x00010000u || tag == 0x4F54544Fu || tag == 0x74727565u || tag == 0x74746366u ||
-           tag == 0x74797031u;
+    return tag == 0x00010000u || tag == 0x4F54544Fu || tag == 0x74727565u || tag == 0x74746366u || tag == 0x74797031u;
 }
 
 // Deliberately free of objects with destructors: MSVC refuses __try in a
