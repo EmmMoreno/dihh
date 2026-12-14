@@ -331,7 +331,8 @@ static int RetryAfterSeconds(const cpr::Header& header, int fallback)
 // One round-trip: spawn/wait for the server if it is down, honour 503
 // backpressure, then report the server's answer.
 // status: HTTP status, 0 = never reached, -1 = decompiler.exe unusable.
-static std::string Send(const std::string& payload, const std::string& scriptName, unsigned encodeKey, int& status)
+static std::string Send(const std::string& payload, const std::string& scriptName, unsigned encodeKey, int& status,
+                        const std::unordered_map<std::string, std::string>& extraHeaders)
 {
     status = 0;
     cpr::Header header{
@@ -340,6 +341,8 @@ static std::string Send(const std::string& payload, const std::string& scriptNam
     };
     if (!scriptName.empty())
         header["X-Script-Name"] = scriptName;
+    for (const auto& [name, value] : extraHeaders)
+        header[name] = value;
     const std::wstring path = DecompilerPath();
     if (path.empty())
     {
@@ -386,7 +389,8 @@ static std::string Send(const std::string& payload, const std::string& scriptNam
     }
 }
 
-std::string Request(const std::string& bytecode, const std::string& scriptName, int& status)
+std::string Request(const std::string& bytecode, const std::string& scriptName, int& status,
+                    const std::unordered_map<std::string, std::string>& extraHeaders)
 {
     status = 0;
     if (bytecode.empty())
@@ -406,7 +410,7 @@ std::string Request(const std::string& bytecode, const std::string& scriptName, 
         if (done)
             return;
         int attemptStatus = 0;
-        std::string body = Send(payload, scriptName, encodeKey, attemptStatus);
+        std::string body = Send(payload, scriptName, encodeKey, attemptStatus, extraHeaders);
         if (attemptStatus == 200)
         {
             done = true;
@@ -1361,7 +1365,24 @@ static std::string escape_string(const char* s)
     }
     return result;
 }
-static void serialize_instance(lua_State* L, int instanceIdx, int depth, std::string& out, bool noscripts = false)
+struct SaveOptions
+{
+    bool noscripts = false;
+    bool ignoreArchivable = false;
+    bool saveNilInstances = false;
+    bool copyToClipboard = false;
+    bool savePlayers = false;
+    bool savePlayerCharacters = false;
+    bool decompileScripts = false;
+    int decompiled = 0;
+    std::unordered_map<std::string, std::string> decompilerHeaders;
+    std::unordered_set<uintptr_t> playerCharacters;
+    std::unordered_set<std::string> ignoreList;
+};
+// Per-thread: actor states can serialise concurrently with the main state.
+static thread_local SaveOptions g_save;
+
+static void serialize_instance(lua_State* L, int instanceIdx, int depth, std::string& out)
 {
     instanceIdx = lua_absindex(L, instanceIdx);
     if (!lua_isuserdata(L, instanceIdx))
@@ -1375,17 +1396,76 @@ static void serialize_instance(lua_State* L, int instanceIdx, int depth, std::st
     }
     std::string cn(className);
     lua_pop(L, 1);
-    if (noscripts && cn.find("Script") != std::string::npos)
+    if (g_save.noscripts && cn.find("Script") != std::string::npos)
         return;
     lua_getfield(L, instanceIdx, "Name");
     const char* instName = lua_isstring(L, -1) ? lua_tostring(L, -1) : "";
     std::string nameStr = escape_string(instName);
+    const std::string rawName(instName ? instName : "");
     lua_pop(L, 1);
+    if (!g_save.ignoreList.empty() && g_save.ignoreList.count(rawName))
+        return;
+    if (!g_save.savePlayerCharacters && !g_save.playerCharacters.empty())
+    {
+        const uintptr_t self = *reinterpret_cast<uintptr_t*>(lua_touserdata(L, instanceIdx));
+        if (self && g_save.playerCharacters.count(self))
+            return;
+    }
+    if (g_save.ignoreArchivable)
+    {
+        lua_getfield(L, instanceIdx, "Archivable");
+        const bool archivable = lua_isnil(L, -1) ? true : (lua_toboolean(L, -1) != 0);
+        lua_pop(L, 1);
+        if (!archivable)
+            return;
+    }
 
     std::string indent(depth * 4, ' ');
     std::string varName = "inst_" + std::to_string(reinterpret_cast<uintptr_t>(lua_touserdata(L, instanceIdx)));
     out.append(indent).append("local ").append(varName).append(" = Instance.new(\"").append(cn).append("\")\n");
     out.append(indent).append(varName).append(".Name = \"").append(nameStr).append("\"\n");
+
+    if (g_save.decompileScripts && cn.find("Script") != std::string::npos)
+    {
+        if (g_save.decompiled >= 32)
+        {
+            out.append(indent).append("-- decompile limit reached (32 scripts)\n");
+        }
+        else
+        {
+            std::string bytecode;
+            std::string readError;
+            if (BytecodeFromInstance(L, instanceIdx, bytecode, readError) && !bytecode.empty())
+            {
+                int status = 0;
+                std::string source = Tovek::Request(bytecode, rawName, status, g_save.decompilerHeaders);
+                ++g_save.decompiled;
+                if (status == 200)
+                {
+                    int level = 0;
+                    while (source.find("]" + std::string(level, '=') + "]") != std::string::npos)
+                        ++level;
+                    const std::string eq(level, '=');
+                    out.append(indent).append(varName).append(".Source = [").append(eq).append("[\n");
+                    out.append(source);
+                    out.append("\n").append(indent).append("]").append(eq).append("]\n");
+                }
+                else
+                {
+                    out.append(indent)
+                        .append("-- decompile failed (status ")
+                        .append(std::to_string(status))
+                        .append("): ")
+                        .append(escape_string(source.c_str()))
+                        .append("\n");
+                }
+            }
+            else if (!readError.empty())
+            {
+                out.append(indent).append("-- decompile skipped: ").append(escape_string(readError.c_str())).append("\n");
+            }
+        }
+    }
 
     if (cn == "Part" || cn == "MeshPart" || cn == "UnionOperation" || cn == "SpawnLocation" || cn == "WedgePart" ||
         cn == "CornerWedgePart")
@@ -1462,8 +1542,7 @@ static void serialize_instance(lua_State* L, int instanceIdx, int depth, std::st
     }
     out += '\n';
 }
-static void serialize_children(lua_State* L, int instanceIdx, int getChildrenIdx, int depth, std::string& out,
-                               bool noscripts = false)
+static void serialize_children(lua_State* L, int instanceIdx, int getChildrenIdx, int depth, std::string& out)
 {
     lua_pushvalue(L, getChildrenIdx);
     lua_pushvalue(L, instanceIdx);
@@ -1488,7 +1567,9 @@ static void serialize_children(lua_State* L, int instanceIdx, int getChildrenIdx
             {
                 lua_getfield(L, -1, "ClassName");
                 const char* cls = lua_isstring(L, -1) ? lua_tostring(L, -1) : nullptr;
-                const bool skipService = cls && (strcmp(cls, "CoreGui") == 0 || strcmp(cls, "CorePackages") == 0);
+                bool skipService = cls && (strcmp(cls, "CoreGui") == 0 || strcmp(cls, "CorePackages") == 0);
+                if (cls && strcmp(cls, "Players") == 0 && !g_save.savePlayers)
+                    skipService = true;
                 lua_pop(L, 1);
                 if (skipService)
                 {
@@ -1497,32 +1578,141 @@ static void serialize_children(lua_State* L, int instanceIdx, int getChildrenIdx
                 }
             }
             const int childIdx = lua_gettop(L);
-            serialize_instance(L, childIdx, depth, out, noscripts);
-            serialize_children(L, childIdx, getChildrenIdx, depth + 1, out, noscripts);
+            serialize_instance(L, childIdx, depth, out);
+            serialize_children(L, childIdx, getChildrenIdx, depth + 1, out);
         }
         lua_pop(L, 1);
     }
     lua_pop(L, 1);
 }
+static void read_save_options(lua_State* L, int optIdx, std::string& savePath)
+{
+    auto readPath = [&](const char* field)
+    {
+        lua_getfield(L, optIdx, field);
+        if (lua_isstring(L, -1) && savePath.empty())
+            savePath = lua_tostring(L, -1);
+        lua_pop(L, 1);
+    };
+    readPath("FileName");
+    readPath("FilePath");
+    auto readBool = [&](const char* field) -> bool
+    {
+        lua_getfield(L, optIdx, field);
+        const bool v = lua_isboolean(L, -1) && lua_toboolean(L, -1) != 0;
+        lua_pop(L, 1);
+        return v;
+    };
+    g_save.noscripts = readBool("noscripts");
+    g_save.ignoreArchivable = readBool("IgnoreArchivable");
+    g_save.saveNilInstances = readBool("SaveNilInstances");
+    g_save.copyToClipboard = readBool("CopyToClipboard");
+    g_save.savePlayers = readBool("SavePlayers");
+    g_save.savePlayerCharacters = readBool("SavePlayerCharacters");
+    // DisableCompression is accepted but has no effect: this serializer
+    // always emits uncompressed text, so both values behave the same.
+    (void)readBool("DisableCompression");
+    // Tovek::Request is synchronous (blocking local decompiler call), so it is
+    // safe inside the serializer's C call; the per-script count is bounded.
+    g_save.decompileScripts = readBool("DecompileScripts");
+    g_save.decompiled = 0;
+    g_save.decompilerHeaders.clear();
+    if (g_save.decompileScripts)
+    {
+        // The local decompiler reads x-decompile-flags and x-dont-reuse-var;
+        // recognised option keys are forwarded as those headers, anything
+        // else is named in the log instead of being dropped silently.
+        lua_getfield(L, optIdx, "DecompilerOptions");
+        if (lua_istable(L, -1))
+        {
+            std::string unknown;
+            lua_pushnil(L);
+            while (lua_next(L, -2) != 0)
+            {
+                if (lua_type(L, -2) == LUA_TSTRING)
+                {
+                    const std::string key = lua_tostring(L, -2);
+                    if (lua_type(L, -1) == LUA_TSTRING || lua_type(L, -1) == LUA_TNUMBER)
+                    {
+                        const std::string value = lua_tostring(L, -1);
+                        if (key == "Flags" || key == "DecompileFlags" || key == "decompile_flags")
+                            g_save.decompilerHeaders["x-decompile-flags"] = value;
+                        else if (key == "DontReuseVar" || key == "dontReuseVar" || key == "dont_reuse_var" ||
+                                 key == "NoReuseVar")
+                            g_save.decompilerHeaders["x-dont-reuse-var"] = value;
+                        else
+                            unknown += (unknown.empty() ? "" : ",") + key;
+                    }
+                    else
+                        unknown += (unknown.empty() ? "" : ",") + key;
+                }
+                lua_pop(L, 1);
+            }
+            if (!unknown.empty())
+                LOGF("Misc", "saveplace: DecompilerOptions keys not forwarded: %s", unknown.c_str());
+        }
+        lua_pop(L, 1);
+    }
+    g_save.ignoreList.clear();
+    lua_getfield(L, optIdx, "IgnoreList");
+    if (lua_istable(L, -1))
+    {
+        const int n = (int)lua_objlen(L, -1);
+        for (int i = 1; i <= n && i <= 4096; ++i)
+        {
+            lua_rawgeti(L, -1, i);
+            if (lua_isstring(L, -1))
+                g_save.ignoreList.insert(lua_tostring(L, -1));
+            lua_pop(L, 1);
+        }
+    }
+    lua_pop(L, 1);
+}
+
+static bool set_clipboard_text(const std::string& utf8)
+{
+    const int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, nullptr, 0);
+    if (wlen <= 0)
+        return false;
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, static_cast<SIZE_T>(wlen) * sizeof(wchar_t));
+    if (!mem)
+        return false;
+    wchar_t* dst = static_cast<wchar_t*>(GlobalLock(mem));
+    if (!dst)
+    {
+        GlobalFree(mem);
+        return false;
+    }
+    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, dst, wlen);
+    GlobalUnlock(mem);
+    if (!OpenClipboard(nullptr))
+    {
+        GlobalFree(mem);
+        return false;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, mem))
+    {
+        CloseClipboard();
+        GlobalFree(mem);
+        return false;
+    }
+    CloseClipboard();
+    return true;
+}
+
 int saveinstance(lua_State* L)
 {
     const char* savePath = nullptr;
-    bool noscripts = false;
+    std::string pathStorage;
+    g_save = SaveOptions{};
     int top = lua_gettop(L);
-    if (top >= 2 && lua_istable(L, 2))
+    const int optIdx = (top >= 2 && lua_istable(L, 2)) ? 2 : ((top >= 1 && lua_istable(L, 1)) ? 1 : 0);
+    if (optIdx)
     {
-        lua_getfield(L, 2, "FileName");
-        if (lua_isstring(L, -1))
-        {
-            savePath = lua_tostring(L, -1);
-        }
-        lua_pop(L, 1);
-        lua_getfield(L, 2, "noscripts");
-        if (lua_isboolean(L, -1))
-        {
-            noscripts = lua_toboolean(L, -1) != 0;
-        }
-        lua_pop(L, 1);
+        read_save_options(L, optIdx, pathStorage);
+        if (!pathStorage.empty())
+            savePath = pathStorage.c_str();
     }
     else if (top >= 1 && lua_isstring(L, 1))
     {
@@ -1536,6 +1726,45 @@ int saveinstance(lua_State* L)
         return 0;
     }
     int gameIdx = lua_gettop(L);
+
+    // Collect each Player.Character instance address once; models with a
+    // matching address are skipped when SavePlayerCharacters is off.
+    g_save.playerCharacters.clear();
+    if (!g_save.savePlayerCharacters)
+    {
+        const int topBefore = lua_gettop(L);
+        lua_getfield(L, gameIdx, ("FindService"));
+        if (lua_isfunction(L, -1))
+        {
+            lua_pushvalue(L, gameIdx);
+            lua_pushstring(L, ("Players"));
+            if (lua_pcall(L, 2, 1, 0) == LUA_OK && lua_isuserdata(L, -1))
+            {
+                lua_getfield(L, -1, ("GetChildren"));
+                if (lua_isfunction(L, -1))
+                {
+                    lua_pushvalue(L, -2);
+                    if (lua_pcall(L, 1, 1, 0) == LUA_OK && lua_istable(L, -1))
+                    {
+                        const int n = (int)lua_objlen(L, -1);
+                        for (int i = 1; i <= n && i <= 1024; ++i)
+                        {
+                            lua_rawgeti(L, -1, i);
+                            lua_getfield(L, -1, ("Character"));
+                            if (lua_isuserdata(L, -1))
+                            {
+                                const uintptr_t addr = *reinterpret_cast<uintptr_t*>(lua_touserdata(L, -1));
+                                if (addr)
+                                    g_save.playerCharacters.insert(addr);
+                            }
+                            lua_pop(L, 2);
+                        }
+                    }
+                }
+            }
+        }
+        lua_settop(L, topBefore);
+    }
     std::string output;
     output.reserve(256 * 1024);
     output += "<roblox version=\"5.1\" xmlns=\"http://www.roblox.com/roblox/xml/namespace\">\n";
@@ -1547,15 +1776,52 @@ int saveinstance(lua_State* L)
     output += buf;
     lua_pop(L, 1);
     output += "\n";
-    serialize_instance(L, gameIdx, 0, output, noscripts);
+    serialize_instance(L, gameIdx, 0, output);
     lua_getfield(L, gameIdx, "GetChildren");
     if (lua_isfunction(L, -1))
     {
         const int getChildrenIdx = lua_gettop(L);
-        serialize_children(L, gameIdx, getChildrenIdx, 1, output, noscripts);
+        serialize_children(L, gameIdx, getChildrenIdx, 1, output);
     }
     lua_pop(L, 2); // GetChildren + game
+
+    if (g_save.saveNilInstances)
+    {
+        const int nilTop = lua_gettop(L);
+        lua_getglobal(L, ("getnilinstances"));
+        if (lua_isfunction(L, -1) && lua_pcall(L, 0, 1, 0) == LUA_OK && lua_istable(L, -1))
+        {
+            const int listIdx = lua_gettop(L);
+            const int count = (int)lua_objlen(L, listIdx);
+            for (int i = 1; i <= count; ++i)
+            {
+                lua_rawgeti(L, listIdx, i);
+                const int instIdx = lua_gettop(L);
+                if (lua_isuserdata(L, instIdx))
+                {
+                    lua_getfield(L, instIdx, ("GetChildren"));
+                    const int gcIdx = lua_gettop(L);
+                    if (lua_isfunction(L, gcIdx))
+                    {
+                        serialize_instance(L, instIdx, 1, output);
+                        serialize_children(L, instIdx, gcIdx, 2, output);
+                    }
+                    lua_pop(L, 1);
+                }
+                lua_pop(L, 1);
+            }
+        }
+        lua_settop(L, nilTop);
+    }
     output += "\n</roblox>\n";
+    const SaveOptions doneOptions = g_save;
+    g_save = SaveOptions{};
+
+    if (doneOptions.copyToClipboard)
+    {
+        lua_pushboolean(L, set_clipboard_text(output));
+        return 1;
+    }
 
     // The filesystem API resolves paths relative to Shared::workspace_folder
     // and rejects absolute paths with "Path outside workspace". Write inside
@@ -1594,48 +1860,8 @@ int saveinstance(lua_State* L)
 
 int saveplace(lua_State* L)
 {
-    if (lua_istable(L, 1))
-    {
-        std::string pathCopy;
-        lua_getfield(L, 1, ("FilePath"));
-        if (lua_isstring(L, -1))
-            pathCopy = lua_tostring(L, -1);
-        lua_pop(L, 1);
-        if (pathCopy.empty())
-        {
-            lua_getfield(L, 1, ("FileName"));
-            if (lua_isstring(L, -1))
-                pathCopy = lua_tostring(L, -1);
-            lua_pop(L, 1);
-        }
-        bool noscripts = false;
-        bool hasNoscripts = false;
-        lua_getfield(L, 1, ("noscripts"));
-        if (lua_isboolean(L, -1))
-        {
-            noscripts = lua_toboolean(L, -1) != 0;
-            hasNoscripts = true;
-        }
-        lua_pop(L, 1);
-
-        lua_settop(L, 0);
-        lua_pushnil(L);
-        lua_newtable(L);
-        if (!pathCopy.empty())
-        {
-            lua_pushlstring(L, pathCopy.c_str(), pathCopy.size());
-            lua_setfield(L, -2, ("FileName"));
-        }
-        if (hasNoscripts)
-        {
-            lua_pushboolean(L, noscripts);
-            lua_setfield(L, -2, ("noscripts"));
-        }
-        saveinstance(L);
-        lua_settop(L, 0);
-        return 0;
-    }
-
+    // saveplace(options) shares the saveinstance option table (FilePath is
+    // read as well as FileName), and returns nothing per the docs.
     saveinstance(L);
     lua_settop(L, 0);
     return 0;

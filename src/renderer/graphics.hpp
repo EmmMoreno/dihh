@@ -27,6 +27,9 @@ struct c_graphics
 
     static float dpi_scale;
     static bool show_ui;
+    // Present sync interval override: -1 keeps the caller's value, 0/1
+    // force vsync off/on (imgui.setvsync).
+    static int vsync_override;
 
     using present_t = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT);
     using resize_buffer_t = HRESULT(WINAPI*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);

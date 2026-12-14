@@ -3226,11 +3226,30 @@ static int sig_getconnectionthread(lua_State* L)
 static int sig_getconnectionfunction(lua_State* L)
 {
     luaL_checktype(L, 1, LUA_TTABLE);
-    // return_raw (arg 2) cannot cross globals here: a function stored in a
-    // foreign (game) state cannot be moved into this state (see
-    // copy_signal_value, which yields nil for functions), so foreign
-    // functions stay hidden exactly as the Function field reports them.
+    const bool returnRaw = lua_toboolean(L, 2) != 0;
     lua_getfield(L, 1, ("Function"));
+    if (returnRaw || lua_isfunction(L, -1))
+        return 1;
+    lua_pop(L, 1);
+    // return_raw: hand back the tracked callback even when it is not a
+    // callable in this state (foreign closures still cannot cross states,
+    // see copy_signal_value, so only tracked refs of this state are found).
+    lua_rawgetfield(L, 1, ("_TFR"));
+    if (lua_isnumber(L, -1))
+    {
+        const int ref = (int)lua_tonumber(L, -1);
+        lua_pop(L, 1);
+        if (ref != LUA_NOREF)
+        {
+            lua_getref(L, ref);
+            return 1;
+        }
+    }
+    else
+    {
+        lua_pop(L, 1);
+    }
+    lua_pushnil(L);
     return 1;
 }
 
@@ -3281,7 +3300,10 @@ static int sig_cfiresignal(lua_State* L)
         read_instance_class_name(probeOwner, probeClass, sizeof(probeClass)) && IsReplicableClass(probeClass);
     if (whitelisted)
         return replicatesignal(L);
-    return firesignal_impl(L, true);
+    // Docs (Madium): cfiresignal fires EVERY engine and script connection
+    // through the event descriptor. Unlike firesignal's Enabled-respecting
+    // path, disabled connections are included here.
+    return firesignal_impl(L, false);
 }
 
 void register_lib(lua_State* L)

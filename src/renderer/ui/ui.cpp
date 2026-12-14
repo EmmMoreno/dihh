@@ -23,11 +23,460 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <atomic>
 #include <mutex>
 #include <sstream>
 #include <thread>
 
 std::deque<module::core::graphics::ui::ui_instruction_t> module::core::graphics::ui::ui_queue;
+std::mutex module::core::graphics::ui::ui_queue_mutex;
+
+namespace
+{
+constexpr int kSnapKeys = 512;
+uint64_t g_keysDown[kSnapKeys / 64] = {};
+uint64_t g_keysPressed[kSnapKeys / 64] = {};
+uint64_t g_keysReleased[kSnapKeys / 64] = {};
+uint64_t g_keysRepeated[kSnapKeys / 64] = {};
+std::atomic<float> g_availX{0.f}, g_availY{0.f};
+std::atomic<float> g_cursorX{0.f}, g_cursorY{0.f};
+std::atomic<float> g_cursorScreenX{0.f}, g_cursorScreenY{0.f};
+std::atomic<int> g_keyGeneration{0};
+std::atomic<bool> g_mouseState[5][5]; // [kind][button]
+
+bool bit_get(const uint64_t* bits, int key)
+{
+    if (key < 0 || key >= kSnapKeys)
+        return false;
+    return (bits[key / 64] >> (key % 64)) & 1u;
+}
+
+bool key_query(const uint64_t* bits, int key)
+{
+    // Torn reads across a snapshot are harmless: a key state is one bit and
+    // the generation retry below settles the frame boundary.
+    const int before = g_keyGeneration.load(std::memory_order_acquire);
+    const bool v = bit_get(bits, key);
+    const int after = g_keyGeneration.load(std::memory_order_acquire);
+    if (before == after)
+        return v;
+    return bit_get(bits, key);
+}
+} // namespace
+
+void module::core::graphics::ui::snapshot_lua_frame_state()
+{
+    using namespace ImGui;
+    ImGuiIO& io = GetIO();
+    uint64_t down[kSnapKeys / 64] = {};
+    uint64_t repeated[kSnapKeys / 64] = {};
+    int keyCount = ImGuiKey_COUNT;
+    if (keyCount > kSnapKeys)
+        keyCount = kSnapKeys;
+    for (int i = 0; i < keyCount; ++i)
+    {
+        bool isDown = io.KeysDown[i];
+        if (i < ImGuiKey_KeysData_SIZE)
+            isDown = isDown || io.KeysData[i].Down;
+        if (isDown)
+            down[i / 64] |= 1ull << (i % 64);
+        // Same repeat logic the ImGui API exposes (key-repeat delay/rate).
+        if (ImGui::IsKeyPressed(i, true))
+            repeated[i / 64] |= 1ull << (i % 64);
+    }
+    g_keyGeneration.fetch_add(1, std::memory_order_acq_rel);
+    for (int i = 0; i < kSnapKeys / 64; ++i)
+    {
+        g_keysPressed[i] = down[i] & ~g_keysDown[i];
+        g_keysReleased[i] = ~down[i] & g_keysDown[i];
+        g_keysRepeated[i] = repeated[i];
+        g_keysDown[i] = down[i];
+    }
+    g_keyGeneration.fetch_add(1, std::memory_order_acq_rel);
+    for (int b = 0; b < 5; ++b)
+    {
+        g_mouseState[0][b].store(ImGui::IsMouseDown(b), std::memory_order_relaxed);
+        g_mouseState[1][b].store(ImGui::IsMouseClicked(b), std::memory_order_relaxed);
+        g_mouseState[2][b].store(ImGui::IsMouseReleased(b), std::memory_order_relaxed);
+        g_mouseState[3][b].store(ImGui::IsMouseDoubleClicked(b), std::memory_order_relaxed);
+        g_mouseState[4][b].store(ImGui::IsMouseDragging(b), std::memory_order_relaxed);
+    }
+}
+
+void module::core::graphics::ui::snapshot_lua_window_state()
+{
+    using namespace ImGui;
+    const ImVec2 avail = GetContentRegionAvail();
+    const ImVec2 cursor = GetCursorPos();
+    const ImVec2 screen = GetCursorScreenPos();
+    g_availX.store(avail.x, std::memory_order_relaxed);
+    g_availY.store(avail.y, std::memory_order_relaxed);
+    g_cursorX.store(cursor.x, std::memory_order_relaxed);
+    g_cursorY.store(cursor.y, std::memory_order_relaxed);
+    g_cursorScreenX.store(screen.x, std::memory_order_relaxed);
+    g_cursorScreenY.store(screen.y, std::memory_order_relaxed);
+}
+
+module::core::graphics::ui::TextureResolverFn module::core::graphics::ui::resolve_texture_ref = nullptr;
+
+namespace
+{
+std::mutex g_popupMutex;
+std::unordered_map<std::string, bool> g_popupOpen;
+std::unordered_map<std::string, uint32_t> g_ids;
+float g_styleColors[ImGuiCol_COUNT][4] = {};
+std::unordered_map<std::string, std::string> g_payloads;
+std::unordered_map<std::string, std::pair<float, float>> g_textSizes;
+std::mutex g_itemMutex;
+struct ItemState
+{
+    float minX = 0.f, minY = 0.f, maxX = 0.f, maxY = 0.f;
+    uint8_t hover = 0, active = 0, clicked = 0, edited = 0, focused = 0, visible = 0;
+    uint8_t activated = 0, deactivated = 0, deactivatedAfterEdit = 0, toggledOpen = 0;
+};
+std::unordered_map<std::string, std::vector<ItemState>> g_items;
+struct WindowState
+{
+    bool focused = false;
+    bool hovered = false;
+    bool appearing = false;
+    bool collapsed = false;
+};
+std::unordered_map<std::string, WindowState> g_windowState;
+std::atomic<int> g_mouseCursor{0};
+std::atomic<float> g_fontSize{0.f};
+std::atomic<float> g_textLineHeight{0.f};
+std::atomic<float> g_winPosX{0.f}, g_winPosY{0.f}, g_winW{0.f}, g_winH{0.f};
+std::atomic<float> g_scrollX{0.f}, g_scrollY{0.f};
+std::atomic<float> g_contentMaxX{0.f}, g_contentMaxY{0.f}, g_cursorStartX{0.f}, g_cursorStartY{0.f};
+std::atomic<float> g_scrollMaxX{0.f}, g_scrollMaxY{0.f};
+std::atomic<float> g_frameH{0.f}, g_frameHS{0.f}, g_textLineSpacing{0.f};
+std::atomic<int> g_anyItem[3];
+} // namespace
+
+bool module::core::graphics::ui::lua_any_item(int which)
+{
+    if (which < 0 || which > 2)
+        return false;
+    return g_anyItem[which].load(std::memory_order_relaxed) != 0;
+}
+
+void module::core::graphics::ui::lua_frame_metrics(float& frameHeight, float& frameHeightSpacing, float& textLineSpacing)
+{
+    frameHeight = g_frameH.load(std::memory_order_relaxed);
+    frameHeightSpacing = g_frameHS.load(std::memory_order_relaxed);
+    textLineSpacing = g_textLineSpacing.load(std::memory_order_relaxed);
+}
+
+void module::core::graphics::ui::lua_window_metrics(float& contentMaxX, float& contentMaxY, float& cursorStartX,
+                                                    float& cursorStartY, float& scrollMaxX, float& scrollMaxY)
+{
+    contentMaxX = g_contentMaxX.load(std::memory_order_relaxed);
+    contentMaxY = g_contentMaxY.load(std::memory_order_relaxed);
+    cursorStartX = g_cursorStartX.load(std::memory_order_relaxed);
+    cursorStartY = g_cursorStartY.load(std::memory_order_relaxed);
+    scrollMaxX = g_scrollMaxX.load(std::memory_order_relaxed);
+    scrollMaxY = g_scrollMaxY.load(std::memory_order_relaxed);
+}
+
+void module::core::graphics::ui::lua_window_pos(float& x, float& y)
+{
+    x = g_winPosX.load(std::memory_order_relaxed);
+    y = g_winPosY.load(std::memory_order_relaxed);
+}
+
+void module::core::graphics::ui::lua_window_size(float& w, float& h)
+{
+    w = g_winW.load(std::memory_order_relaxed);
+    h = g_winH.load(std::memory_order_relaxed);
+}
+
+void module::core::graphics::ui::lua_scroll_pos(float& x, float& y)
+{
+    x = g_scrollX.load(std::memory_order_relaxed);
+    y = g_scrollY.load(std::memory_order_relaxed);
+}
+
+bool module::core::graphics::ui::lua_window_focused(const char* window)
+{
+    std::lock_guard<std::mutex> lock(g_itemMutex);
+    auto it = window ? g_windowState.find(window) : g_windowState.end();
+    return it != g_windowState.end() && it->second.focused;
+}
+
+bool module::core::graphics::ui::lua_window_hovered(const char* window)
+{
+    std::lock_guard<std::mutex> lock(g_itemMutex);
+    auto it = window ? g_windowState.find(window) : g_windowState.end();
+    return it != g_windowState.end() && it->second.hovered;
+}
+
+bool module::core::graphics::ui::lua_window_appearing(const char* window)
+{
+    std::lock_guard<std::mutex> lock(g_itemMutex);
+    auto it = window ? g_windowState.find(window) : g_windowState.end();
+    return it != g_windowState.end() && it->second.appearing;
+}
+
+bool module::core::graphics::ui::lua_window_collapsed(const char* window)
+{
+    std::lock_guard<std::mutex> lock(g_itemMutex);
+    auto it = window ? g_windowState.find(window) : g_windowState.end();
+    return it != g_windowState.end() && it->second.collapsed;
+}
+
+int module::core::graphics::ui::lua_mouse_cursor()
+{
+    return g_mouseCursor.load(std::memory_order_relaxed);
+}
+
+void module::core::graphics::ui::lua_item_rect(const char* window, int ordinal, float& minX, float& minY, float& maxX,
+                                               float& maxY)
+{
+    minX = minY = maxX = maxY = 0.f;
+    if (!window || ordinal < 1)
+        return;
+    std::lock_guard<std::mutex> lock(g_itemMutex);
+    auto it = g_items.find(window);
+    if (it == g_items.end() || ordinal > (int)it->second.size())
+        return;
+    const ItemState& r = it->second[ordinal - 1];
+    minX = r.minX;
+    minY = r.minY;
+    maxX = r.maxX;
+    maxY = r.maxY;
+}
+
+int module::core::graphics::ui::lua_item_flag(const char* window, int ordinal, int which)
+{
+    if (!window || ordinal < 1)
+        return 0;
+    std::lock_guard<std::mutex> lock(g_itemMutex);
+    auto it = g_items.find(window);
+    if (it == g_items.end() || ordinal > (int)it->second.size())
+        return 0;
+    const ItemState& r = it->second[ordinal - 1];
+    switch (which)
+    {
+    case 0:
+        return r.hover;
+    case 1:
+        return r.active;
+    case 2:
+        return r.clicked;
+    case 3:
+        return r.edited;
+    case 4:
+        return r.focused;
+    case 5:
+        return r.visible;
+    case 6:
+        return r.activated;
+    case 7:
+        return r.deactivated;
+    case 8:
+        return r.deactivatedAfterEdit;
+    case 9:
+        return r.toggledOpen;
+    default:
+        return 0;
+    }
+}
+
+float module::core::graphics::ui::lua_font_size()
+{
+    return g_fontSize.load(std::memory_order_relaxed);
+}
+
+float module::core::graphics::ui::lua_text_line_height()
+{
+    return g_textLineHeight.load(std::memory_order_relaxed);
+}
+
+namespace
+{
+struct TableState
+{
+    int columnCount = 0;
+    int currentColumn = -1;
+    int rowIndex = -1;
+    int columnFlags = 0;
+    std::vector<std::string> columnNames;
+    std::vector<int> columnFlagsList;
+};
+std::mutex g_tableStateMutex;
+std::unordered_map<std::string, TableState> g_tableState;
+TableState table_state_copy(const char* window)
+{
+    if (!window)
+        return {};
+    std::lock_guard<std::mutex> lock(g_tableStateMutex);
+    auto it = g_tableState.find(window);
+    return it == g_tableState.end() ? TableState{} : it->second;
+}
+} // namespace
+
+int module::core::graphics::ui::lua_table_column_count(const char* window)
+{
+    return table_state_copy(window).columnCount;
+}
+
+int module::core::graphics::ui::lua_table_column_index(const char* window)
+{
+    return table_state_copy(window).currentColumn + 1;
+}
+
+int module::core::graphics::ui::lua_table_row_index(const char* window)
+{
+    return table_state_copy(window).rowIndex;
+}
+
+int module::core::graphics::ui::lua_table_column_flags(const char* window, int column)
+{
+    const TableState st = table_state_copy(window);
+    if (column > 0 && column <= (int)st.columnFlagsList.size())
+        return st.columnFlagsList[column - 1];
+    return st.columnFlags;
+}
+
+int module::core::graphics::ui::lua_table_column_name(const char* window, int column, char* out, size_t outSize)
+{
+    if (!out || outSize == 0)
+        return 0;
+    out[0] = '\0';
+    const TableState state = table_state_copy(window);
+    if (column < 1 || column > (int)state.columnNames.size())
+        return 0;
+    const std::string& name = state.columnNames[column - 1];
+    strncpy_s(out, outSize, name.c_str(), _TRUNCATE);
+    return (int)name.size();
+}
+
+bool module::core::graphics::ui::lua_item_hovered(const char* window, int ordinal)
+{
+    return lua_item_flag(window, ordinal, 0) != 0;
+}
+
+bool module::core::graphics::ui::lua_popup_open(const char* name)
+{
+    if (!name)
+        return false;
+    std::lock_guard<std::mutex> lock(g_popupMutex);
+    auto it = g_popupOpen.find(name);
+    return it != g_popupOpen.end() && it->second;
+}
+
+uint32_t module::core::graphics::ui::lua_get_id(const char* name)
+{
+    if (!name)
+        return 0;
+    std::lock_guard<std::mutex> lock(g_popupMutex);
+    auto it = g_ids.find(name);
+    return it == g_ids.end() ? 0 : it->second;
+}
+
+bool module::core::graphics::ui::lua_text_size(const char* text, float& x, float& y)
+{
+    x = y = 0.f;
+    if (!text)
+        return false;
+    std::lock_guard<std::mutex> lock(g_popupMutex);
+    auto it = g_textSizes.find(text);
+    if (it == g_textSizes.end())
+        return false;
+    x = it->second.first;
+    y = it->second.second;
+    return true;
+}
+
+bool module::core::graphics::ui::lua_drag_source_open(const char* window)
+{
+    if (!window)
+        return false;
+    std::lock_guard<std::mutex> lock(g_popupMutex);
+    auto it = g_popupOpen.find(std::string("drag:") + window);
+    return it != g_popupOpen.end() && it->second;
+}
+
+bool module::core::graphics::ui::lua_drag_target_open(const char* window)
+{
+    if (!window)
+        return false;
+    std::lock_guard<std::mutex> lock(g_popupMutex);
+    auto it = g_popupOpen.find(std::string("target:") + window);
+    return it != g_popupOpen.end() && it->second;
+}
+
+bool module::core::graphics::ui::lua_accept_payload(const char* type, char* out, size_t outSize)
+{
+    if (!type || !out || outSize == 0)
+        return false;
+    out[0] = '\0';
+    std::lock_guard<std::mutex> lock(g_popupMutex);
+    auto it = g_payloads.find(type);
+    if (it == g_payloads.end())
+        return false;
+    strncpy_s(out, outSize, it->second.c_str(), _TRUNCATE);
+    return true;
+}
+
+bool module::core::graphics::ui::lua_style_color(int index, float& r, float& g, float& b, float& a)
+{
+    r = g = b = a = 0.f;
+    if (index < 0 || index >= ImGuiCol_COUNT)
+        return false;
+    std::lock_guard<std::mutex> lock(g_popupMutex);
+    r = g_styleColors[index][0];
+    g = g_styleColors[index][1];
+    b = g_styleColors[index][2];
+    a = g_styleColors[index][3];
+    return true;
+}
+
+bool module::core::graphics::ui::lua_key_down(int key)
+{
+    return key_query(g_keysDown, key);
+}
+
+bool module::core::graphics::ui::lua_key_pressed(int key)
+{
+    return key_query(g_keysPressed, key);
+}
+
+bool module::core::graphics::ui::lua_key_released(int key)
+{
+    return key_query(g_keysReleased, key);
+}
+
+bool module::core::graphics::ui::lua_key_repeated(int key)
+{
+    return key_query(g_keysRepeated, key);
+}
+
+bool module::core::graphics::ui::lua_mouse_state(int kind, int button)
+{
+    if (kind < 0 || kind > 4 || button < 0 || button > 4)
+        return false;
+    return g_mouseState[kind][button].load(std::memory_order_relaxed);
+}
+
+void module::core::graphics::ui::lua_content_avail(float& x, float& y)
+{
+    x = g_availX.load(std::memory_order_relaxed);
+    y = g_availY.load(std::memory_order_relaxed);
+}
+
+void module::core::graphics::ui::lua_cursor_pos(float& x, float& y)
+{
+    x = g_cursorX.load(std::memory_order_relaxed);
+    y = g_cursorY.load(std::memory_order_relaxed);
+}
+
+void module::core::graphics::ui::lua_cursor_screen_pos(float& x, float& y)
+{
+    x = g_cursorScreenX.load(std::memory_order_relaxed);
+    y = g_cursorScreenY.load(std::memory_order_relaxed);
+}
 
 static std::unordered_map<std::string, bool> checkbox_states;
 static std::unordered_map<std::string, float> slider_states;
@@ -329,11 +778,53 @@ static void execute_script(const std::string& src)
     task_scheduler::RequestExecution(src);
 }
 
+// Begin* pairs return whether their End* may run; calling End* anyway
+// corrupts the ImGui window stack. One replay of a window's instruction list
+// runs per frame, so the stacks are reset in draw_lua_ui before each window.
+namespace
+{
+std::vector<bool> g_menuOpen;
+std::vector<bool> g_tableOpen;
+std::vector<bool> g_popupOpenStack;
+std::vector<bool> g_listBoxOpenStack;
+std::vector<bool> g_comboOpenStack;
+std::vector<bool> g_dragSourceStack;
+std::vector<bool> g_dragTargetStack;
+bool g_menuBarOpen = false;
+bool g_mainMenuBarOpen = false;
+} // namespace
+
 static void render_instruction(module::core::graphics::ui::ui_instruction_t* inst, const std::string& window_name)
 {
     using namespace ImGui;
     switch (inst->type)
     {
+    case module::core::graphics::ui::ui_instruction_t::TEXT_COLORED:
+    {
+        TextColored(ImVec4(inst->color[0], inst->color[1], inst->color[2], inst->color[3]), ("%s"),
+                    inst->text_content.c_str());
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::TEXT_WRAPPED:
+    {
+        TextWrapped(("%s"), inst->text_content.c_str());
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::TEXT_DISABLED:
+    {
+        TextDisabled(("%s"), inst->text_content.c_str());
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BULLET:
+    {
+        Bullet();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BULLET_TEXT:
+    {
+        BulletText(("%s"), inst->text_content.c_str());
+        break;
+    }
     case module::core::graphics::ui::ui_instruction_t::TEXT:
     {
         if (!inst->text_title.empty() && !inst->text_content.empty())
@@ -418,6 +909,29 @@ static void render_instruction(module::core::graphics::ui::ui_instruction_t* ins
         }
         break;
     }
+    case module::core::graphics::ui::ui_instruction_t::COLOR_EDIT3:
+    {
+        if (ColorEdit3(inst->text_title.c_str(), inst->color))
+            module::core::graphics::ui::c_ui::fire_callback_color(inst->color_callback, inst->color[0],
+                                                                  inst->color[1], inst->color[2], inst->color[3]);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::COLOR_PICKER3:
+    {
+        if (ColorPicker3(inst->text_title.c_str(), inst->color))
+            module::core::graphics::ui::c_ui::fire_callback_color(inst->color_callback, inst->color[0],
+                                                                  inst->color[1], inst->color[2], inst->color[3]);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::TREE_NODE_EX:
+    {
+        if (TreeNodeEx(inst->treename_title.c_str(), inst->table_flags))
+        {
+            module::core::graphics::ui::c_ui::fire_callback_void(inst->treenode_callback);
+            TreePop();
+        }
+        break;
+    }
     case module::core::graphics::ui::ui_instruction_t::COLOR_PICKER:
     {
         if (ColorEdit4(inst->text_title.c_str(), inst->color))
@@ -475,66 +989,1000 @@ static void render_instruction(module::core::graphics::ui::ui_instruction_t* ins
         NextColumn();
         break;
     }
+    case module::core::graphics::ui::ui_instruction_t::SELECTABLE:
+    {
+        if (Selectable(inst->selectable_title.c_str(), inst->selectable_selected,
+                       (ImGuiSelectableFlags)inst->selectable_flags))
+            module::core::graphics::ui::c_ui::fire_callback_void(inst->selectable_callback);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SET_CURSOR_POS:
+    {
+        SetCursorPos(ImVec2(inst->window_pos[0], inst->window_pos[1]));
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SET_SCROLL_X:
+    {
+        SetScrollX(inst->float_value);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SET_SCROLL_Y:
+    {
+        SetScrollY(inst->float_value);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::IMAGE:
+    case module::core::graphics::ui::ui_instruction_t::IMAGE_BUTTON:
+    {
+        void* tex = module::core::graphics::ui::resolve_texture_ref
+                        ? module::core::graphics::ui::resolve_texture_ref(Shared::ExploitThread, inst->texture_ref)
+                        : nullptr;
+        if (!tex)
+            break;
+        const ImVec2 size(inst->image_size[0], inst->image_size[1]);
+        const ImVec2 uv0(inst->uv0[0], inst->uv0[1]);
+        const ImVec2 uv1(inst->uv1[0], inst->uv1[1]);
+        const ImVec4 tint(inst->tint[0], inst->tint[1], inst->tint[2], inst->tint[3]);
+        const ImVec4 border(inst->border[0], inst->border[1], inst->border[2], inst->border[3]);
+        if (inst->type == module::core::graphics::ui::ui_instruction_t::IMAGE)
+        {
+            Image(reinterpret_cast<ImTextureID>(tex), size, uv0, uv1, tint, border);
+        }
+        else if (ImageButton(reinterpret_cast<ImTextureID>(tex), size, uv0, uv1, -1, border, tint))
+        {
+            module::core::graphics::ui::c_ui::fire_callback_void(inst->button_callback);
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SMALL_BUTTON:
+    {
+        if (SmallButton(inst->button_title.c_str()))
+            module::core::graphics::ui::c_ui::fire_callback_void(inst->button_callback);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::ARROW_BUTTON:
+    {
+        ArrowButton(inst->menu_title.c_str(), (ImGuiDir)inst->style_index);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::INVISIBLE_BUTTON:
+    {
+        if (InvisibleButton(inst->child_id.c_str(), ImVec2(inst->image_size[0], inst->image_size[1])))
+            module::core::graphics::ui::c_ui::fire_callback_void(inst->button_callback);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SET_ITEM_TOOLTIP:
+    {
+        if (IsItemHovered())
+        {
+            BeginTooltip();
+            TextUnformatted(inst->tooltip_text.c_str());
+            EndTooltip();
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::TABLE_SET_BG_COLOR:
+    {
+        TableSetBgColor((ImGuiTableBgTarget)inst->table_flags,
+                        GetColorU32(ImVec4(inst->color[0], inst->color[1], inst->color[2], inst->color[3])),
+                        inst->columns_count);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::TABLE_SET_COLUMN_ENABLED:
+    {
+        TableSetColumnEnabled(inst->columns_count, inst->window_flag);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::TABLE_HEADER:
+    {
+        TableHeader(inst->menu_title.c_str());
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::TABLE_NEXT_ROW_FLAGS:
+    {
+        TableNextRow((ImGuiTableRowFlags)inst->table_flags, inst->float_value);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::TAB_ITEM_BUTTON:
+    {
+        if (TabItemButton(inst->menu_title.c_str(), (ImGuiTabItemFlags)inst->table_flags))
+            module::core::graphics::ui::c_ui::fire_callback_void(inst->button_callback);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BUTTON_EX:
+    {
+        if (ButtonEx(inst->button_title.c_str(), ImVec2(inst->image_size[0], inst->image_size[1]),
+                     (ImGuiButtonFlags)inst->table_flags))
+            module::core::graphics::ui::c_ui::fire_callback_void(inst->button_callback);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::ARROW_BUTTON_EX:
+    {
+        ArrowButtonEx(inst->menu_title.c_str(), (ImGuiDir)inst->style_index,
+                      ImVec2(inst->image_size[0], inst->image_size[1]), (ImGuiButtonFlags)inst->table_flags);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BEGIN_TOOLTIP_EX:
+    {
+        BeginTooltipEx((ImGuiTooltipFlags)inst->table_flags, (ImGuiWindowFlags)inst->style_index);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BEGIN_GROUP:
+    {
+        BeginGroup();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::END_GROUP:
+    {
+        EndGroup();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BEGIN_LIST_BOX:
+    {
+        g_listBoxOpenStack.push_back(
+            BeginListBox(inst->menu_title.c_str(), ImVec2(inst->child_size[0], inst->child_size[1])));
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::END_LIST_BOX:
+    {
+        if (!g_listBoxOpenStack.empty())
+        {
+            if (g_listBoxOpenStack.back())
+                EndListBox();
+            g_listBoxOpenStack.pop_back();
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BEGIN_TOOLTIP:
+    {
+        BeginTooltip();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::END_TOOLTIP:
+    {
+        EndTooltip();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SET_ITEM_ALLOW_OVERLAP:
+    {
+        SetItemAllowOverlap();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SET_CURSOR_SCREEN_POS:
+    {
+        SetCursorScreenPos(ImVec2(inst->window_pos[0], inst->window_pos[1]));
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::OPEN_POPUP_ON_ITEM_CLICK:
+    {
+        OpenPopupOnItemClick(inst->menu_title.empty() ? nullptr : inst->menu_title.c_str(),
+                             (ImGuiPopupFlags)inst->table_flags);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SET_TAB_ITEM_CLOSED:
+    {
+        SetTabItemClosed(inst->menu_title.c_str());
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BEGIN_DRAG_SOURCE:
+    {
+        const bool open = BeginDragDropSource(inst->table_flags);
+        g_dragSourceStack.push_back(open);
+        {
+            std::lock_guard<std::mutex> lock(g_popupMutex);
+            g_popupOpen[std::string("drag:") + window_name] = open;
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::END_DRAG_SOURCE:
+    {
+        if (!g_dragSourceStack.empty())
+        {
+            if (g_dragSourceStack.back())
+                EndDragDropSource();
+            g_dragSourceStack.pop_back();
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SET_DRAG_PAYLOAD:
+    {
+        if (!g_dragSourceStack.empty() && g_dragSourceStack.back())
+            SetDragDropPayload(inst->menu_title.c_str(), inst->text_content.data(),
+                               inst->text_content.size());
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BEGIN_DRAG_TARGET:
+    {
+        const bool open = BeginDragDropTarget();
+        g_dragTargetStack.push_back(open);
+        {
+            std::lock_guard<std::mutex> lock(g_popupMutex);
+            g_popupOpen[std::string("target:") + window_name] = open;
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::END_DRAG_TARGET:
+    {
+        if (!g_dragTargetStack.empty())
+        {
+            if (g_dragTargetStack.back())
+                EndDragDropTarget();
+            g_dragTargetStack.pop_back();
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::ALIGN_TEXT:
+    {
+        AlignTextToFramePadding();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SLIDER_ANGLE:
+    {
+        std::string id = window_name + ("/angle/") + inst->slider_title;
+        float& rad = slider_states[id];
+        if (SliderAngle(inst->slider_title.c_str(), &rad, inst->slider_min, inst->slider_max))
+            module::core::graphics::ui::c_ui::fire_callback_float(inst->slider_callback, rad);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::CALC_TEXT_SIZE:
+    {
+        const ImVec2 sz = CalcTextSize(inst->text_content.c_str());
+        std::lock_guard<std::mutex> lock(g_popupMutex);
+        g_textSizes[inst->text_content] = {sz.x, sz.y};
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::DRAW_CIRCLE:
+    case module::core::graphics::ui::ui_instruction_t::DRAW_CIRCLE_FILLED:
+    {
+        ImDrawList* dl = GetWindowDrawList();
+        const ImVec2 center(inst->window_pos[0], inst->window_pos[1]);
+        const ImU32 col = GetColorU32(ImVec4(inst->color[0], inst->color[1], inst->color[2], inst->color[3]));
+        if (inst->type == module::core::graphics::ui::ui_instruction_t::DRAW_CIRCLE)
+            dl->AddCircle(center, inst->float_value, col, 0, 1.5f);
+        else
+            dl->AddCircleFilled(center, inst->float_value, col);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::DRAW_LINE:
+    {
+        ImDrawList* dl = GetWindowDrawList();
+        const ImU32 col = GetColorU32(ImVec4(inst->color[0], inst->color[1], inst->color[2], inst->color[3]));
+        dl->AddLine(ImVec2(inst->window_pos[0], inst->window_pos[1]),
+                    ImVec2(inst->image_size[0], inst->image_size[1]), col, 1.5f);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::DRAW_RECT:
+    case module::core::graphics::ui::ui_instruction_t::DRAW_RECT_FILLED:
+    {
+        ImDrawList* dl = GetWindowDrawList();
+        const ImU32 col = GetColorU32(ImVec4(inst->color[0], inst->color[1], inst->color[2], inst->color[3]));
+        const ImVec2 p1(inst->window_pos[0], inst->window_pos[1]);
+        const ImVec2 p2(inst->image_size[0], inst->image_size[1]);
+        if (inst->type == module::core::graphics::ui::ui_instruction_t::DRAW_RECT)
+            dl->AddRect(p1, p2, col, 0.f, 0, 1.5f);
+        else
+            dl->AddRectFilled(p1, p2, col);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::DRAW_TEXT:
+    {
+        ImDrawList* dl = GetWindowDrawList();
+        const ImU32 col = GetColorU32(ImVec4(inst->color[0], inst->color[1], inst->color[2], inst->color[3]));
+        dl->AddText(ImVec2(inst->window_pos[0], inst->window_pos[1]), col, inst->text_content.c_str());
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::DOCK_SPACE:
+    {
+        DockSpace(GetID(inst->menu_title.c_str()), ImVec2(inst->window_size[0], inst->window_size[1]),
+                  (ImGuiDockNodeFlags)inst->table_flags);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::ACCEPT_DRAG_PAYLOAD:
+    {
+        const ImGuiPayload* payload =
+            AcceptDragDropPayload(inst->menu_title.c_str(), inst->table_flags);
+        if (payload && payload->Data && payload->DataSize > 0)
+        {
+            std::lock_guard<std::mutex> lock(g_popupMutex);
+            g_payloads[inst->menu_title] =
+                std::string(static_cast<const char*>(payload->Data), (size_t)payload->DataSize);
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::GET_STYLE_COLOR:
+    {
+        if (inst->style_index >= 0 && inst->style_index < ImGuiCol_COUNT)
+        {
+            const ImVec4 col = GetStyleColorVec4((ImGuiCol)inst->style_index);
+            std::lock_guard<std::mutex> lock(g_popupMutex);
+            g_styleColors[inst->style_index][0] = col.x;
+            g_styleColors[inst->style_index][1] = col.y;
+            g_styleColors[inst->style_index][2] = col.z;
+            g_styleColors[inst->style_index][3] = col.w;
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::INPUT_MULTILINE:
+    {
+        char buf[512];
+        strncpy_s(buf, inst->input_text.c_str(), sizeof(buf) - 1);
+        if (InputTextMultiline(inst->input_title.c_str(), buf, sizeof(buf), ImVec2(0, 0)))
+        {
+            inst->input_text = buf;
+            module::core::graphics::ui::c_ui::fire_callback_str(inst->input_callback, inst->input_text);
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::INPUT_WITH_HINT:
+    {
+        char buf[512] = {};
+        if (InputTextWithHint(inst->input_title.c_str(), inst->text_title.c_str(), buf, sizeof(buf)))
+            module::core::graphics::ui::c_ui::fire_callback_str(inst->input_callback, buf);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::COLOR_BUTTON:
+    {
+        if (ColorButton(inst->text_title.c_str(),
+                        ImVec4(inst->color[0], inst->color[1], inst->color[2], inst->color[3])))
+            module::core::graphics::ui::c_ui::fire_callback_void(inst->button_callback);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SEPARATOR_TEXT:
+    {
+        // This ImGui version has no SeparatorText: draw the text and a
+        // separator instead of silently dropping the instruction.
+        TextUnformatted(inst->text_title.c_str());
+        Separator();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::INDENT:
+    {
+        Indent();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::UNINDENT:
+    {
+        Unindent();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SET_NEXT_ITEM_OPEN:
+    {
+        SetNextItemOpen(inst->window_flag);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SET_SCROLL_HERE_Y:
+    {
+        SetScrollHereY(inst->float_value);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SET_ITEM_DEFAULT_FOCUS:
+    {
+        SetItemDefaultFocus();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::STYLE_COLORS:
+    {
+        switch (inst->style_index)
+        {
+        case 0:
+            StyleColorsDark();
+            break;
+        case 1:
+            StyleColorsClassic();
+            break;
+        case 2:
+            StyleColorsLight();
+            break;
+        default:
+            break;
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::RADIO:
+    {
+        if (RadioButton(inst->radio_title.c_str(), inst->radio_selected))
+            module::core::graphics::ui::c_ui::fire_callback_void(inst->radio_callback);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::PLOT_LINES:
+    {
+        if (!inst->plot_values.empty())
+            PlotLines(inst->plot_title.c_str(), inst->plot_values.data(), (int)inst->plot_values.size(), 0, nullptr,
+                      inst->plot_min, inst->plot_max);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::PLOT_HISTOGRAM:
+    {
+        if (!inst->plot_values.empty())
+            PlotHistogram(inst->plot_title.c_str(), inst->plot_values.data(), (int)inst->plot_values.size(), 0,
+                          nullptr, inst->plot_min, inst->plot_max);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::PUSH_FONT:
+    {
+        ImFont* f = inst->font_ptr ? static_cast<ImFont*>(inst->font_ptr) : nullptr;
+        ImFontAtlas* fonts = GetIO().Fonts;
+        if (!f && fonts && !inst->font_name.empty())
+        {
+            for (int i = 0; i < fonts->Fonts.Size; ++i)
+            {
+                ImFont* candidate = fonts->Fonts[i];
+                if (candidate && candidate->ConfigData && candidate->ConfigData->Name[0] &&
+                    inst->font_name == candidate->ConfigData->Name)
+                {
+                    f = candidate;
+                    break;
+                }
+            }
+        }
+        if (!f && fonts && inst->font_index >= 0 && inst->font_index < fonts->Fonts.Size)
+            f = fonts->Fonts[inst->font_index];
+        if (f)
+            PushFont(f);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::POP_FONT:
+    {
+        PopFont();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::PUSH_STYLE_COLOR:
+    {
+        PushStyleColor(inst->style_index,
+                       ImVec4(inst->style_color[0], inst->style_color[1], inst->style_color[2], inst->style_color[3]));
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::POP_STYLE_COLOR:
+    {
+        PopStyleColor(inst->pop_count);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BEGIN_CHILD:
+    {
+        BeginChild(inst->child_id.c_str(), ImVec2(inst->child_size[0], inst->child_size[1]), inst->child_border,
+                   (ImGuiWindowFlags)inst->child_flags);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::END_CHILD:
+    {
+        EndChild();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::PUSH_ITEM_WIDTH:
+    {
+        PushItemWidth(inst->item_width);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::POP_ITEM_WIDTH:
+    {
+        PopItemWidth();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SET_NEXT_ITEM_WIDTH:
+    {
+        SetNextItemWidth(inst->item_width);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BEGIN_MENU_BAR:
+    {
+        g_menuBarOpen = BeginMenuBar();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::END_MENU_BAR:
+    {
+        if (g_menuBarOpen)
+            EndMenuBar();
+        g_menuBarOpen = false;
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BEGIN_MENU:
+    {
+        g_menuOpen.push_back(ImGui::BeginMenu(inst->menu_title.c_str()));
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::END_MENU:
+    {
+        // Qualified: user32 also exports EndMenu, which makes an unqualified
+        // call ambiguous under `using namespace ImGui`.
+        if (!g_menuOpen.empty())
+        {
+            if (g_menuOpen.back())
+                ImGui::EndMenu();
+            g_menuOpen.pop_back();
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::MENU_ITEM:
+    {
+        if (MenuItem(inst->menu_title.c_str()))
+            module::core::graphics::ui::c_ui::fire_callback_void(inst->button_callback);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BEGIN_TABLE:
+    {
+        const bool open = BeginTable(inst->table_id.c_str(), inst->table_columns, (ImGuiTableFlags)inst->table_flags);
+        g_tableOpen.push_back(open);
+        if (open)
+        {
+            std::lock_guard<std::mutex> lock(g_tableStateMutex);
+            TableState& st = g_tableState[window_name];
+            st.columnCount = inst->table_columns;
+            st.currentColumn = -1;
+            st.rowIndex = -1;
+            st.columnNames.clear();
+            st.columnFlagsList.clear();
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::END_TABLE:
+    {
+        if (!g_tableOpen.empty())
+        {
+            if (g_tableOpen.back())
+                EndTable();
+            g_tableOpen.pop_back();
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::TABLE_NEXT_ROW:
+    {
+        TableNextRow();
+        std::lock_guard<std::mutex> lock(g_tableStateMutex);
+        TableState& st = g_tableState[window_name];
+        ++st.rowIndex;
+        st.currentColumn = -1;
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::TABLE_NEXT_COLUMN:
+    {
+        TableNextColumn();
+        std::lock_guard<std::mutex> lock(g_tableStateMutex);
+        TableState& st = g_tableState[window_name];
+        ++st.currentColumn;
+        st.columnFlags = (int)TableGetColumnFlags();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::TABLE_SET_COLUMN_INDEX:
+    {
+        TableSetColumnIndex((int)inst->style_index);
+        std::lock_guard<std::mutex> lock(g_tableStateMutex);
+        TableState& st = g_tableState[window_name];
+        st.currentColumn = (int)inst->style_index;
+        st.columnFlags = (int)TableGetColumnFlags();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::TABLE_SETUP_SCROLL_FREEZE:
+    {
+        TableSetupScrollFreeze(inst->columns_count, inst->table_columns);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::PUSH_CLIP_RECT:
+    {
+        PushClipRect(ImVec2(inst->window_pos[0], inst->window_pos[1]),
+                     ImVec2(inst->window_size[0], inst->window_size[1]), inst->window_flag);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::POP_CLIP_RECT:
+    {
+        PopClipRect();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SET_SCROLL_HERE_X:
+    {
+        SetScrollHereX(inst->float_value);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::PUSH_ALLOW_KEYBOARD_FOCUS:
+    {
+        PushAllowKeyboardFocus(inst->window_flag);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::POP_ALLOW_KEYBOARD_FOCUS:
+    {
+        PopAllowKeyboardFocus();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::TABLE_SETUP_COLUMN:
+    {
+        TableSetupColumn(inst->column_name.c_str(), (ImGuiTableColumnFlags)inst->table_flags, inst->float_value);
+        std::lock_guard<std::mutex> lock(g_tableStateMutex);
+        TableState& st = g_tableState[window_name];
+        st.columnNames.push_back(inst->column_name);
+        st.columnFlagsList.push_back((int)TableGetColumnFlags((int)st.columnNames.size()));
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::TABLE_HEADERS_ROW:
+    {
+        TableHeadersRow();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::OPEN_POPUP:
+    {
+        OpenPopup(inst->menu_title.c_str());
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BEGIN_POPUP:
+    {
+        const bool open = BeginPopup(inst->menu_title.c_str());
+        g_popupOpenStack.push_back(open);
+        {
+            std::lock_guard<std::mutex> lock(g_popupMutex);
+            g_popupOpen[inst->menu_title] = open;
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::END_POPUP:
+    {
+        if (!g_popupOpenStack.empty())
+        {
+            if (g_popupOpenStack.back())
+                EndPopup();
+            g_popupOpenStack.pop_back();
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::CLOSE_CURRENT_POPUP:
+    {
+        CloseCurrentPopup();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::PUSH_TEXT_WRAP:
+    {
+        PushTextWrapPos(inst->float_value);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::POP_TEXT_WRAP:
+    {
+        PopTextWrapPos();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::KEYBOARD_FOCUS:
+    {
+        SetKeyboardFocusHere();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::DRAG_FLOAT:
+    {
+        std::string id = window_name + ("/drag/") + inst->slider_title;
+        float& v = slider_states[id];
+        if (DragFloat(inst->slider_title.c_str(), &v, 0.1f, inst->slider_min, inst->slider_max))
+            module::core::graphics::ui::c_ui::fire_callback_float(inst->slider_callback, v);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::DRAG_INT:
+    {
+        std::string id = window_name + ("/dragi/") + inst->slider_title;
+        int& v = combo_states[id];
+        if (DragInt(inst->slider_title.c_str(), &v, 1, (int)inst->slider_min, (int)inst->slider_max))
+            module::core::graphics::ui::c_ui::fire_callback_int(inst->slider_callback, v);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::INPUT_FLOAT:
+    {
+        std::string id = window_name + ("/inf/") + inst->input_title;
+        float& v = slider_states[id];
+        if (InputFloat(inst->input_title.c_str(), &v))
+            module::core::graphics::ui::c_ui::fire_callback_float(inst->input_callback, v);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::INPUT_INT:
+    {
+        std::string id = window_name + ("/ini/") + inst->input_title;
+        int& v = combo_states[id];
+        if (InputInt(inst->input_title.c_str(), &v))
+            module::core::graphics::ui::c_ui::fire_callback_int(inst->input_callback, v);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::GET_ID:
+    {
+        const uint32_t id = GetID(inst->menu_title.c_str());
+        std::lock_guard<std::mutex> lock(g_popupMutex);
+        g_ids[inst->menu_title] = id;
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::TEXT_EX:
+    {
+        TextUnformatted(inst->text_title.c_str());
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BEGIN_POPUP_CONTEXT:
+    {
+        const char* id = inst->menu_title.empty() ? nullptr : inst->menu_title.c_str();
+        bool open = false;
+        if (inst->style_index == 1)
+            open = BeginPopupContextWindow(id, (ImGuiPopupFlags)inst->table_flags);
+        else if (inst->style_index == 2)
+            open = BeginPopupContextVoid(id, (ImGuiPopupFlags)inst->table_flags);
+        else
+            open = BeginPopupContextItem(id, (ImGuiPopupFlags)inst->table_flags);
+        g_popupOpenStack.push_back(open);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BEGIN_COMBO:
+    {
+        const bool open = BeginCombo(inst->menu_title.c_str(), inst->text_title.c_str());
+        g_comboOpenStack.push_back(open);
+        {
+            std::lock_guard<std::mutex> lock(g_popupMutex);
+            g_popupOpen[("combo:") + inst->menu_title] = open;
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::END_COMBO:
+    {
+        if (!g_comboOpenStack.empty())
+        {
+            if (g_comboOpenStack.back())
+                EndCombo();
+            g_comboOpenStack.pop_back();
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::PUSH_ITEM_FLAG:
+    {
+        PushItemFlag((ImGuiItemFlags)inst->style_index, inst->window_flag);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::POP_ITEM_FLAG:
+    {
+        PopItemFlag();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::SET_MOUSE_CURSOR:
+    {
+        SetMouseCursor((ImGuiMouseCursor)inst->style_index);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BEGIN_POPUP_MODAL:
+    {
+        bool open = inst->window_flag;
+        const bool shown = BeginPopupModal(inst->menu_title.c_str(), &open);
+        g_popupOpenStack.push_back(shown);
+        {
+            std::lock_guard<std::mutex> lock(g_popupMutex);
+            g_popupOpen[inst->menu_title] = shown;
+        }
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::BEGIN_MAIN_MENU_BAR:
+    {
+        g_mainMenuBarOpen = BeginMainMenuBar();
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::END_MAIN_MENU_BAR:
+    {
+        if (g_mainMenuBarOpen)
+            EndMainMenuBar();
+        g_mainMenuBarOpen = false;
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::PUSH_STYLE_VAR:
+    {
+        if (inst->style_var_is_vec)
+            PushStyleVar((ImGuiStyleVar)inst->style_var_index,
+                         ImVec2(inst->style_var_vec[0], inst->style_var_vec[1]));
+        else
+            PushStyleVar((ImGuiStyleVar)inst->style_var_index, inst->style_var_value);
+        break;
+    }
+    case module::core::graphics::ui::ui_instruction_t::POP_STYLE_VAR:
+    {
+        PopStyleVar(inst->pop_count);
+        break;
+    }
     default:
         break;
+    }
+
+    // Per-item hover state for ImGui.IsItemHovered: only item-producing
+    // instructions get an entry, and entries are ordinal-matched with the
+    // Lua build order (one-frame stale by design).
+    bool isItem = false;
+    switch (inst->type)
+    {
+    case module::core::graphics::ui::ui_instruction_t::BUTTON:
+    case module::core::graphics::ui::ui_instruction_t::CHECKBOX:
+    case module::core::graphics::ui::ui_instruction_t::INPUT:
+    case module::core::graphics::ui::ui_instruction_t::SLIDER:
+    case module::core::graphics::ui::ui_instruction_t::LISTBOX:
+    case module::core::graphics::ui::ui_instruction_t::COMBO:
+    case module::core::graphics::ui::ui_instruction_t::COLOR_PICKER:
+    case module::core::graphics::ui::ui_instruction_t::SELECTABLE:
+    case module::core::graphics::ui::ui_instruction_t::RADIO:
+    case module::core::graphics::ui::ui_instruction_t::MENU_ITEM:
+    case module::core::graphics::ui::ui_instruction_t::TABITEM:
+    case module::core::graphics::ui::ui_instruction_t::DRAG_FLOAT:
+    case module::core::graphics::ui::ui_instruction_t::DRAG_INT:
+    case module::core::graphics::ui::ui_instruction_t::INPUT_FLOAT:
+    case module::core::graphics::ui::ui_instruction_t::INPUT_INT:
+    case module::core::graphics::ui::ui_instruction_t::IMAGE_BUTTON:
+    case module::core::graphics::ui::ui_instruction_t::TAB_ITEM_BUTTON:
+    case module::core::graphics::ui::ui_instruction_t::SMALL_BUTTON:
+    case module::core::graphics::ui::ui_instruction_t::ARROW_BUTTON:
+    case module::core::graphics::ui::ui_instruction_t::INVISIBLE_BUTTON:
+        isItem = true;
+        break;
+    default:
+        break;
+    }
+    if (isItem)
+    {
+        ItemState st;
+        const ImVec2 mn = GetItemRectMin();
+        const ImVec2 mx = GetItemRectMax();
+        st.minX = mn.x;
+        st.minY = mn.y;
+        st.maxX = mx.x;
+        st.maxY = mx.y;
+        st.hover = IsItemHovered() ? 1 : 0;
+        st.active = IsItemActive() ? 1 : 0;
+        st.clicked = IsItemClicked() ? 1 : 0;
+        st.edited = IsItemEdited() ? 1 : 0;
+        st.focused = IsItemFocused() ? 1 : 0;
+        st.visible = IsItemVisible() ? 1 : 0;
+        st.activated = IsItemActivated() ? 1 : 0;
+        st.deactivated = IsItemDeactivated() ? 1 : 0;
+        st.deactivatedAfterEdit = IsItemDeactivatedAfterEdit() ? 1 : 0;
+        st.toggledOpen = IsItemToggledOpen() ? 1 : 0;
+        std::lock_guard<std::mutex> lock(g_itemMutex);
+        g_items[window_name].push_back(st);
     }
 }
 
 void module::core::graphics::ui::c_ui::draw_lua_ui()
 {
     using namespace ImGui;
+    std::lock_guard<std::mutex> queueLock(module::core::graphics::ui::ui_queue_mutex);
     std::unordered_map<std::string, std::vector<module::core::graphics::ui::ui_instruction_t*>> window_map;
     for (auto& inst : ui_queue)
         window_map[inst.ui_title].push_back(&inst);
     for (auto& [window_name, instructions] : window_map)
     {
+        g_menuOpen.clear();
+        g_tableOpen.clear();
+        g_popupOpenStack.clear();
+        g_listBoxOpenStack.clear();
+        g_comboOpenStack.clear();
+        g_dragSourceStack.clear();
+        g_dragTargetStack.clear();
+        g_menuBarOpen = false;
+        g_mainMenuBarOpen = false;
+        {
+            std::lock_guard<std::mutex> itemLock(g_itemMutex);
+            g_items[window_name].clear();
+            WindowState ws;
+            ws.focused = IsWindowFocused();
+            ws.hovered = IsWindowHovered();
+            ws.appearing = IsWindowAppearing();
+            ws.collapsed = IsWindowCollapsed();
+            g_windowState[window_name] = ws;
+        }
+        g_fontSize.store(GetFontSize(), std::memory_order_relaxed);
+        g_textLineHeight.store(GetTextLineHeight(), std::memory_order_relaxed);
+        {
+            const ImVec2 wp = GetWindowPos();
+            const ImVec2 ws = GetWindowSize();
+            g_winPosX.store(wp.x, std::memory_order_relaxed);
+            g_winPosY.store(wp.y, std::memory_order_relaxed);
+            g_winW.store(ws.x, std::memory_order_relaxed);
+            g_winH.store(ws.y, std::memory_order_relaxed);
+        }
+        // Window-level settings must be applied before Begin.
+        for (auto* pre : instructions)
+        {
+            if (pre->type == module::core::graphics::ui::ui_instruction_t::SET_WINDOW_SIZE)
+                SetNextWindowSize(ImVec2(pre->window_size[0], pre->window_size[1]), (ImGuiCond)pre->window_cond);
+            else if (pre->type == module::core::graphics::ui::ui_instruction_t::SET_WINDOW_POS)
+                SetNextWindowPos(ImVec2(pre->window_pos[0], pre->window_pos[1]), (ImGuiCond)pre->window_cond,
+                                 ImVec2(pre->window_pivot[0], pre->window_pivot[1]));
+            else if (pre->type == module::core::graphics::ui::ui_instruction_t::SET_WINDOW_COLLAPSED)
+                SetNextWindowCollapsed(pre->window_flag);
+            else if (pre->type == module::core::graphics::ui::ui_instruction_t::SET_WINDOW_FOCUS)
+                SetNextWindowFocus();
+            else if (pre->type == module::core::graphics::ui::ui_instruction_t::SET_WINDOW_BG_ALPHA)
+                SetNextWindowBgAlpha(pre->float_value);
+            else if (pre->type == module::core::graphics::ui::ui_instruction_t::SET_WINDOW_CONTENT_SIZE)
+                SetNextWindowContentSize(ImVec2(pre->window_size[0], pre->window_size[1]));
+            else if (pre->type == module::core::graphics::ui::ui_instruction_t::SET_NEXT_WINDOW_SCROLL)
+                SetNextWindowScroll(ImVec2(pre->window_pos[0], pre->window_pos[1]));
+            else if (pre->type == module::core::graphics::ui::ui_instruction_t::SET_WINDOW_SIZE_CONSTRAINTS)
+                SetNextWindowSizeConstraints(ImVec2(pre->window_pos[0], pre->window_pos[1]),
+                                             ImVec2(pre->window_size[0], pre->window_size[1]), nullptr, nullptr);
+        }
         if (!Begin(window_name.c_str()))
         {
             End();
             continue;
         }
-        bool has_tabbar = false;
-        std::string tabbar_name;
+        snapshot_lua_window_state();
+        // Sequential replay: tab bars open in place, and only the selected
+        // tab's content renders. A closed popup's contents are skipped until
+        // their matching EndPopup.
+        using Type = module::core::graphics::ui::ui_instruction_t::Type;
+        int popupSkip = 0;
+        bool tabBarOpen = false;
+        bool tabOpen = false;
+        bool tabSelected = false;
         for (auto* inst : instructions)
         {
-            if (inst->type == module::core::graphics::ui::ui_instruction_t::TABBAR)
+            if (inst->type == Type::TABBAR)
             {
-                has_tabbar = true;
-                tabbar_name = inst->tabbar_title;
-                break;
-            }
-        }
-        if (has_tabbar && BeginTabBar(tabbar_name.c_str()))
-        {
-            std::unordered_map<std::string, std::vector<module::core::graphics::ui::ui_instruction_t*>> tab_content;
-            for (auto* inst : instructions)
-            {
-                if (!inst->parent_tabbar.empty())
-                    tab_content[inst->parent_tabbar].push_back(inst);
-            }
-            for (auto* inst : instructions)
-            {
-                if (inst->type == module::core::graphics::ui::ui_instruction_t::TABITEM &&
-                    BeginTabItem(inst->tabitem_title.c_str()))
+                if (tabOpen)
                 {
-                    auto it = tab_content.find(inst->tabitem_title);
-                    if (it != tab_content.end())
-                    {
-                        for (auto* ci : it->second)
-                            render_instruction(ci, window_name);
-                    }
                     EndTabItem();
+                    tabOpen = false;
                 }
+                if (tabBarOpen)
+                    EndTabBar();
+                tabBarOpen = BeginTabBar(inst->tabbar_title.c_str());
+                tabSelected = false;
+                continue;
             }
-            EndTabBar();
+            if (inst->type == Type::TABITEM)
+            {
+                if (!tabBarOpen)
+                    continue;
+                if (tabOpen)
+                {
+                    EndTabItem();
+                    tabOpen = false;
+                }
+                tabOpen = BeginTabItem(inst->tabitem_title.c_str()) != 0;
+                tabSelected = tabOpen;
+                continue;
+            }
+            if (tabBarOpen && !tabSelected)
+                continue; // content of a tab that is not selected
+
+            const bool isPopupBegin =
+                inst->type == Type::BEGIN_POPUP || inst->type == Type::BEGIN_POPUP_MODAL ||
+                inst->type == Type::BEGIN_POPUP_CONTEXT;
+            const bool isBlockBegin = isPopupBegin || inst->type == Type::BEGIN_COMBO;
+            const bool isBlockEnd = inst->type == Type::END_POPUP || inst->type == Type::END_COMBO;
+            if (popupSkip > 0)
+            {
+                if (isBlockBegin)
+                    ++popupSkip;
+                else if (isBlockEnd)
+                {
+                    --popupSkip;
+                    if (popupSkip == 0)
+                        render_instruction(inst, window_name);
+                }
+                continue;
+            }
+            render_instruction(inst, window_name);
+            if (isPopupBegin && !g_popupOpenStack.empty() && !g_popupOpenStack.back())
+                popupSkip = 1;
+            else if (inst->type == Type::BEGIN_COMBO && !g_comboOpenStack.empty() && !g_comboOpenStack.back())
+                popupSkip = 1;
         }
-        for (auto* inst : instructions)
+        if (tabOpen)
+            EndTabItem();
+        if (tabBarOpen)
+            EndTabBar();
+        g_scrollX.store(GetScrollX(), std::memory_order_relaxed);
+        g_scrollY.store(GetScrollY(), std::memory_order_relaxed);
         {
-            if (inst->parent_tabbar.empty() && inst->type != module::core::graphics::ui::ui_instruction_t::TABBAR)
-                render_instruction(inst, window_name);
+            const ImVec2 cm = GetContentRegionMax();
+            const ImVec2 cs = GetCursorStartPos();
+            g_contentMaxX.store(cm.x, std::memory_order_relaxed);
+            g_contentMaxY.store(cm.y, std::memory_order_relaxed);
+            g_cursorStartX.store(cs.x, std::memory_order_relaxed);
+            g_cursorStartY.store(cs.y, std::memory_order_relaxed);
+            g_scrollMaxX.store(GetScrollMaxX(), std::memory_order_relaxed);
+            g_scrollMaxY.store(GetScrollMaxY(), std::memory_order_relaxed);
         }
         End();
     }
+
+    g_frameH.store(GetFrameHeight(), std::memory_order_relaxed);
+    g_frameHS.store(GetFrameHeightWithSpacing(), std::memory_order_relaxed);
+    g_textLineSpacing.store(GetTextLineHeightWithSpacing(), std::memory_order_relaxed);
+    g_anyItem[0].store(IsAnyItemHovered() ? 1 : 0, std::memory_order_relaxed);
+    g_anyItem[1].store(IsAnyItemActive() ? 1 : 0, std::memory_order_relaxed);
+    g_anyItem[2].store(IsAnyItemFocused() ? 1 : 0, std::memory_order_relaxed);
+    g_mouseCursor.store((int)GetMouseCursor(), std::memory_order_relaxed);
 }
 
 namespace

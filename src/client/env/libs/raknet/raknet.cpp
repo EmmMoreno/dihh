@@ -1,6 +1,7 @@
 #include "client/env/libs/raknet/Raknet.hpp"
 
 #include "client/env/env.hpp"
+#include "core/diagnostics/log.hpp"
 #include "core/features/feature_gates.hpp"
 #include "core/globals.hpp"
 #include "core/roblox/offsets/update.hpp"
@@ -224,8 +225,12 @@ void RecordPacket(uint8_t id, uint8_t itemId, uint32_t bitsUsed, PacketPriority 
     e.broadcast = broadcast;
     e.forceReceipt = forceReceipt;
     e.blocked = false;
-    e.truncated = size > MaxStoredPacketBytes;
-    e.bytes.assign(bytes, bytes + (std::min)((size_t)size, MaxStoredPacketBytes));
+    // Join data carries the replication schema; keep it whole (bounded) so a
+    // later analysis can read class/property names out of it.
+    const bool isJoin = itemId == ItemTypeJoinData || itemId == ItemTypeJoinDataV2;
+    const size_t keep = isJoin ? (std::min)((size_t)size, MaxJoinPacketBytes) : MaxStoredPacketBytes;
+    e.truncated = size > keep;
+    e.bytes.assign(bytes, bytes + keep);
     e.summary = (id == 0x83 && size >= 2) ? DecodeReplicationItem(bytes, size) : ("");
     std::lock_guard<std::mutex> lock(logMutex);
     packetLog.push_back(std::move(e));
@@ -1105,6 +1110,151 @@ int raknet_remove_receive_hook(lua_State* L)
     lua_pushboolean(L, false);
     return 1;
 }
+static bool SafeReadPtr(uintptr_t address, uintptr_t& out)
+{
+    out = 0;
+    if (!CheckMemory(address))
+        return false;
+    __try
+    {
+        out = *reinterpret_cast<uintptr_t*>(address);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+static bool SafeReadCString(uintptr_t address, char* out, size_t size)
+{
+    if (!out || size < 2 || !CheckMemory(address))
+        return false;
+    __try
+    {
+        size_t i = 0;
+        for (; i + 1 < size; ++i)
+        {
+            const char c = *reinterpret_cast<char*>(address + i);
+            out[i] = c;
+            if (c == '\0')
+                break;
+        }
+        out[size - 1] = '\0';
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+static bool PrintableAscii(const char* s)
+{
+    if (!s || !s[0])
+        return false;
+    for (const char* p = s; *p; ++p)
+    {
+        if (*p < 0x20 || *p > 0x7E)
+            return false;
+    }
+    return true;
+}
+
+// Diagnostic used while reverse engineering the ClientReplicator structures:
+// bounded BFS over pointer fields looking for strings that match known class
+// names (the replication schema stores class names). Output goes to
+// Logs.log (logs.on).
+int raknet_scaninstance(lua_State* L)
+{
+    if (!lua_isuserdata(L, 1))
+        luaL_typeerror(L, 1, ("Instance"));
+    const uintptr_t addr = *reinterpret_cast<uintptr_t*>(lua_touserdata(L, 1));
+    std::unordered_set<std::string> targets;
+    if (lua_istable(L, 2))
+    {
+        const int n = (int)lua_objlen(L, 2);
+        for (int i = 1; i <= n && i <= 256; ++i)
+        {
+            lua_rawgeti(L, 2, i);
+            if (lua_isstring(L, -1))
+                targets.insert(lua_tostring(L, -1));
+            lua_pop(L, 1);
+        }
+    }
+    LOGF("Raknet", "scan instance=0x%llX targets=%zu", (unsigned long long)addr, targets.size());
+    if (!addr || !CheckMemory(addr) || targets.empty())
+    {
+        lua_pushboolean(L, false);
+        return 1;
+    }
+
+    std::unordered_set<uintptr_t> visited;
+    std::vector<std::pair<uintptr_t, int>> queue;
+    queue.push_back({addr, 0});
+    visited.insert(addr);
+    int clusters = 0;
+    size_t head = 0;
+    while (head < queue.size() && visited.size() < 20000 && clusters < 40)
+    {
+        const auto [node, depth] = queue[head++];
+        const int words = depth == 0 ? 0x100 : 16;
+        std::vector<std::string> found;
+        for (int i = 0; i < words; ++i)
+        {
+            uintptr_t value = 0;
+            if (!SafeReadPtr(node + (uintptr_t)i * 8, value) || !value || !CheckMemory(value))
+                continue;
+            char text[64] = {};
+            if (SafeReadCString(value, text, sizeof(text)) && PrintableAscii(text) && targets.count(text))
+                found.push_back(std::string(text) + "@0x" + std::to_string(i * 8));
+            if (depth < 8 && visited.insert(value).second)
+                queue.push_back({value, depth + 1});
+        }
+        // Short names live inline in std::string (SSO, <=15 chars).
+        char block[64] = {};
+        if (SafeReadCString(node, block, sizeof(block)))
+        {
+            for (int off = 0; off + 1 < 32 && block[off]; ++off)
+            {
+                if (block[off] >= 0x20 && targets.count(std::string(block + off)))
+                {
+                    found.push_back(std::string(block + off) + "@inline+0x" + std::to_string(off));
+                    break;
+                }
+            }
+        }
+        // A schema table holds many class entries; a lone name is just an
+        // Instance/service link, so only clusters are reported.
+        if (found.size() >= 2)
+        {
+            std::string joined;
+            for (size_t i = 0; i < found.size() && i < 10; ++i)
+            {
+                if (i)
+                    joined += ",";
+                joined += found[i];
+            }
+            LOGF("Raknet", "scan cluster depth=%d node=0x%llX n=%zu [%s]", depth, (unsigned long long)node,
+                 found.size(), joined.c_str());
+            ++clusters;
+        }
+    }
+    LOGF("Raknet", "scan done, nodes=%zu clusters=%d", visited.size(), clusters);
+    lua_pushboolean(L, true);
+    return 1;
+}
+
+int raknet_getinstanceaddr(lua_State* L)
+{
+    if (!lua_isuserdata(L, 1))
+        luaL_typeerror(L, 1, ("Instance"));
+    const uintptr_t addr = *reinterpret_cast<uintptr_t*>(lua_touserdata(L, 1));
+    // Heap addresses are below 2^48, so they are exact as doubles.
+    lua_pushnumber(L, (lua_Number)addr);
+    return 1;
+}
+
 int raknet_getpacketlog(lua_State* L)
 {
     auto snap = SnapshotLog();
@@ -1144,6 +1294,13 @@ int raknet_getpacketlog(lua_State* L)
             lua_rawseti(L, -2, i + 1);
         }
         lua_setfield(L, -2, ("Bytes"));
+        // Full stored payload (join data can be megabytes): exposed as a
+        // string only for entries that kept more than the 64-byte preview.
+        if (e.bytes.size() > 64)
+        {
+            lua_pushlstring(L, reinterpret_cast<const char*>(e.bytes.data()), e.bytes.size());
+            lua_setfield(L, -2, ("Data"));
+        }
         lua_rawseti(L, -2, idx++);
     }
     return 1;
@@ -1830,6 +1987,8 @@ void register_lib(lua_State* L)
     Environment->make_table_function(L, ("addreceivehook"), raknet_add_receive_hook, funcnameinc++);
     Environment->make_table_function(L, ("remove_receive_hook"), raknet_remove_receive_hook, funcnameinc++);
     Environment->make_table_function(L, ("removereceivehook"), raknet_remove_receive_hook, funcnameinc++);
+    Environment->make_table_function(L, ("getinstanceaddr"), raknet_getinstanceaddr, funcnameinc++);
+    Environment->make_table_function(L, ("scan"), raknet_scaninstance, funcnameinc++);
     Environment->make_table_function(L, ("getpacketlog"), raknet_getpacketlog, funcnameinc++);
     Environment->make_table_function(L, ("clearpacketlog"), raknet_clearpacketlog, funcnameinc++);
     Environment->make_table_function(L, ("capturepaused"), raknet_capturepaused, funcnameinc++);
