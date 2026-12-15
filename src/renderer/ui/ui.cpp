@@ -3222,7 +3222,7 @@ void module::core::graphics::ui::c_ui::draw()
 
     if (Begin("##orion_root", nullptr,
               ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar |
-                  ImGuiWindowFlags_NoBackground))
+                  ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoResize))
     {
         ImDrawList* dl = GetWindowDrawList();
         const ImVec2 origin = GetWindowPos();
