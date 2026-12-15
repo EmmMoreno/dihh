@@ -168,20 +168,21 @@ template <typename T> struct VMValue4
     }
 };
 
-#define PROTO_LINEINFO_ENC VMValue1
-#define PROTO_LOCVARS_ENC VMValue3
-#define PROTO_UPVALUES_ENC VMValue3
-#define PROTO_DEBUGINSN_ENC VMValue3
+// version-219ebb0408944973 (0.751.0.7511587) Luau encryption macros.
+#define PROTO_LINEINFO_ENC VMValue2
+#define PROTO_LOCVARS_ENC VMValue1
+#define PROTO_UPVALUES_ENC VMValue1
+#define PROTO_DEBUGINSN_ENC VMValue4
 #define PROTO_TYPEINFO_ENC VMValue4
-#define PROTO_SOURCE_ENC VMValue2
-#define PROTO_ABSLINEINFO_ENC VMValue1
+#define PROTO_SOURCE_ENC VMValue3
+#define PROTO_ABSLINEINFO_ENC VMValue2
 #define PROTO_DEBUGNAME_ENC VMValue4
-#define PROTO_USERDATA_ENC VMValue3
-#define UDATA_META_ENC VMValue3
+#define PROTO_USERDATA_ENC VMValue2
+#define UDATA_META_ENC VMValue1
 #define CLOSURE_DEBUGNAME_ENC VMValue0
-#define CLOSURE_CONT_ENC VMValue1
-#define TSTRING_HASH_ENC VMValue3
-#define LSTATE_STACKSIZE_ENC VMValue4
+#define CLOSURE_CONT_ENC VMValue2
+#define TSTRING_HASH_ENC VMValue1
+#define LSTATE_STACKSIZE_ENC VMValue3
 #define PROTO_P_ENC VMValue0
 
 #define proto_lineinfo PROTO_LINEINFO_ENC
@@ -240,7 +241,7 @@ const uintptr_t CallbackOwnerOffset = ClientOffsets::CallbackChain::HolderObject
 const uintptr_t CallbackFunctionOffset = ClientOffsets::CallbackChain::FunctionImpl;
 const uintptr_t LiveThreadRefOffset = ClientOffsets::CallbackChain::LambdaLiveRef;
 const uintptr_t CallbackThreadOffset = ClientOffsets::CallbackChain::LiveRefThread;
-const uintptr_t LuaStateGlobalOffset = 0x48;
+const uintptr_t LuaStateGlobalOffset = 0x20;
 const uintptr_t FunctionRefIdOffset = ClientOffsets::CallbackChain::LiveRefValueRef;
 } // namespace Properties
 
@@ -442,14 +443,16 @@ inline auto Void = (void(__fastcall*)(lua_State*, void**))Offsets::InstanceBridg
 inline auto Void2 = (void(__fastcall*)(lua_State*, void*))Offsets::InstanceBridge::Push;
 inline auto Weak = (void(__fastcall*)(lua_State*, std::weak_ptr<std::uintptr_t>))Offsets::InstanceBridge::Push;
 } // namespace InstanceBridge
-using InternT = std::uintptr_t(__fastcall*)(std::uintptr_t, const char*);
+// 0.751: ClassDescriptor::HashLookUp (0x34F52B0) is a one-argument wrapper
+// around the name-manager interner: it loads its own manager, interns the C
+// string and returns the interned name node pointer used as the lookup key.
+using InternT = std::uintptr_t(__fastcall*)(const char*);
 using FindBucketT = LookupResult*(__fastcall*)(std::uintptr_t, LookupResult*, const std::uintptr_t*, std::uint32_t);
 
 inline std::uintptr_t InternName(const char* name)
 {
     const auto function = reinterpret_cast<InternT>(Offsets::ClassDescriptor::GetPropertyData);
-    const auto manager = *reinterpret_cast<const uintptr_t*>(ClientOffsets::RobloxProperty::NameManagerPtr);
-    return manager && name ? function(manager, name) : 0;
+    return name ? function(name) : 0;
 }
 
 inline LookupResult* FindBucket(std::uintptr_t table, LookupResult* output, const std::uintptr_t* key,

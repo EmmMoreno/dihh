@@ -853,7 +853,7 @@ inline FlagKind GetFlagKind(uintptr_t node)
         !SafeRead(entry, &vtable, sizeof(vtable)))
         return FlagKind::Unknown;
     if (vtable == ClientOffsets::Flags::ValueGetSetBoolVftable ||
-        vtable == ClientOffsets::Flags::ValueGetSetDynamicBoolVftable || vtable == REBASE(0x7298380))
+        vtable == ClientOffsets::Flags::ValueGetSetDynamicBoolVftable)
         return FlagKind::Boolean;
     if (vtable == ClientOffsets::Flags::ValueGetSetIntVftable ||
         vtable == ClientOffsets::Flags::ValueGetSetDynamicIntVftable)

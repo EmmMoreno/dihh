@@ -16,17 +16,17 @@ struct RobloxExtraSpace {
     void* _container; // 0x8
     RobloxExtraSpace* prev; // 0x10
     std::shared_ptr<void> shared; // 0x18
-    char gap_0[0x18];
-    uint64_t Capabilities; // 0x40
-    std::weak_ptr<void> InstanceDefiningCapabilities; // 0x48
-    char gap_1[0x10];
-    std::weak_ptr<uintptr_t> Script; // 0x68
-    uint32_t Identity; // 0x78
-    uint32_t identity_pad; // 0x7C
-    uint64_t identity_assetId; // 0x80
-    void* scriptContext; // 0x88
-    std::weak_ptr<uintptr_t> Actor; // 0x90
-    char gap_2[0x18];
+    char gap_0[0x20]; // 0x20
+    std::weak_ptr<uintptr_t> Actor; // 0x48
+    uint32_t Identity; // 0x58
+    uint32_t identity_pad; // 0x5C
+    uint64_t identity_assetId; // 0x60
+    void* scriptContext; // 0x68
+    std::weak_ptr<void> InstanceDefiningCapabilities; // 0x70
+    uint64_t Capabilities; // 0x80
+    char gap_1[0x8]; // 0x88
+    std::weak_ptr<uintptr_t> Script; // 0x90
+    char gap_2[0x18]; // 0xA0
 };
 
 // option for multiple returns in `lua_pcall' and `lua_call'
@@ -600,19 +600,19 @@ LUA_API int lua_atbreakpoint(lua_State* L);
 LUA_API const char* lua_debugtrace(lua_State* L);
 
 struct lua_Debug {
-    void* userdata; // 0x0
-    int protoid; // 0x8
-    int bytecodeid; // 0xC
-    int linedefined; // 0x10
-    int currentline; // 0x14
-    uint8_t isvararg; // 0x18
-    uint8_t nparams; // 0x19
-    uint8_t nupvals; // 0x1A
-    const char* name; // 0x20
-    const char* what; // 0x28
-    const char* short_src; // 0x30
-    const char* source; // 0x38
-    char ssbuf[256]; // 0x40
+    const char* short_src; // 0x0
+    const char* what; // 0x8
+    const char* name; // 0x10
+    const char* source; // 0x18
+    int bytecodeid; // 0x20
+    int currentline; // 0x24
+    int linedefined; // 0x28
+    int protoid; // 0x2C
+    void* userdata; // 0x30
+    unsigned char nupvals; // 0x38
+    char isvararg; // 0x39
+    char nparams; // 0x3A
+    char ssbuf[LUA_IDSIZE]; // 0x3B
 };
 
 typedef void (*lua_Coverage)(void* context, const char* function, int linedefined, int depth, const int* hits, size_t size);
@@ -636,19 +636,19 @@ LUA_API void lua_getcounters(lua_State* L, int funcindex, void* context, lua_Cou
  * can only be changed when the VM is not running any code */
 struct lua_Callbacks {
     void* userdata; // 0x0
-    void (*interrupt)(lua_State* L, int gc); // 0x8
+    void (*onfree)(lua_State* L, void* block); // 0x8
     void (*preresume)(lua_State* L); // 0x10
     void (*postresume)(lua_State* L); // 0x18
-    void (*userfinalizer)(lua_State* L, lua_State* co); // 0x20
-    void (*userthread)(lua_State* LP, lua_State* L); // 0x28
-    void (*onfree)(lua_State* L, void* block); // 0x30
-    void (*panic)(lua_State* L, int errcode); // 0x38
-    int16_t(*useratom)(lua_State* L, const char* s, size_t l); // 0x40
-    void (*onallocate)(lua_State* L, void* block, size_t osize, size_t nsize, uint8_t memcat, int tt, int tag); // 0x48
-    void (*debugbreak)(lua_State* L, lua_Debug* ar); // 0x50
-    void (*debuginterrupt)(lua_State* L, lua_Debug* ar); // 0x58
-    void (*debugprotectederror)(lua_State* L); // 0x60
-    void (*debugstep)(lua_State* L, lua_Debug* ar); // 0x68
+    void (*interrupt)(lua_State* L, int gc); // 0x20
+    int16_t(*useratom)(lua_State* L, const char* s, size_t l); // 0x28
+    void (*debuginterrupt)(lua_State* L, lua_Debug* ar); // 0x30
+    void (*debugstep)(lua_State* L, lua_Debug* ar); // 0x38
+    void (*panic)(lua_State* L, int errcode); // 0x40
+    void (*debugbreak)(lua_State* L, lua_Debug* ar); // 0x48
+    void (*userfinalizer)(lua_State* L, lua_State* co); // 0x50
+    void (*debugprotectederror)(lua_State* L); // 0x58
+    void (*userthread)(lua_State* LP, lua_State* L); // 0x60
+    void (*onallocate)(lua_State* L, void* block, size_t osize, size_t nsize, uint8_t memcat, int tt, int tag); // 0x68
 };
 
 LUA_API lua_Callbacks* lua_callbacks(lua_State* L);

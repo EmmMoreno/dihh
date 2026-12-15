@@ -21,11 +21,11 @@
 #include <string>
 namespace FFlagOffsets
 {
-inline std::string ClientVersion = "version-70bb79661b974de9";
+inline std::string ClientVersion = "version-219ebb0408944973"; // remaining entries are the 0.750 RbxDumperV2 table; only the direct flags below were refreshed for 0.751
 
 namespace FFlagList
 {
-inline const uintptr_t Pointer = REBASE(0x86780e8);
+inline const uintptr_t Pointer = REBASE(0x8B03B58); // 0.751 FFlag registry
 inline constexpr uintptr_t ToFlag = 0x30;
 inline constexpr uintptr_t ToValue = 0x20;
 } // namespace FFlagList
@@ -5208,7 +5208,7 @@ inline const uintptr_t FaeUpsellPhaseTwoHoldout = REBASE(0x82f7460);
 inline const uintptr_t FailedUrlExpiryTimeSeconds = REBASE(0x8260b60);
 inline const uintptr_t FairMixedPriorityAsymptoteMultDeltaTime = REBASE(0x82b1598);
 inline const uintptr_t FairMixedPriorityAsymptoteMultSizeDistance = REBASE(0x82b15f8);
-inline const uintptr_t FallHeightToggle = REBASE(0x8295a98);
+inline const uintptr_t FallHeightToggle = REBASE(0x86EBCA0);
 inline const uintptr_t FallbackThumbnailColorAsString = REBASE(0x82d1610);
 inline const uintptr_t FastClusterBuiltEventHundredthsPercentage = REBASE(0x829bca8);
 inline const uintptr_t FastClusterBuiltReportTelemetryStat = REBASE(0x829bcc0);
@@ -10924,7 +10924,7 @@ inline const uintptr_t RuppTokenLog = REBASE(0x827b700);
 inline const uintptr_t RuppTokenUpdatePeriodMs = REBASE(0x827b6d8);
 inline const uintptr_t RxRlEn2 = REBASE(0x82ae4f0);
 inline const uintptr_t RxRlReport = REBASE(0x82ae4c0);
-inline const uintptr_t S2PhysicsSenderRate = REBASE(0x826bd58);
+inline const uintptr_t S2PhysicsSenderRate = REBASE(0x86BC810);
 inline const uintptr_t SAuthLocallyPreservePVPosition = REBASE(0x860e0fc);
 inline const uintptr_t SAuthRequirePropertyDependenciesToggled = REBASE(0x82959a8);
 inline const uintptr_t SCMChatSegment = REBASE(0x82b84a8);
@@ -12736,7 +12736,7 @@ inline const uintptr_t TaskSchedulerStackBudget1024 = REBASE(0x8284310);
 inline const uintptr_t TaskSchedulerStackBudget2048 = REBASE(0x82842f8);
 inline const uintptr_t TaskSchedulerStackBudget256 = REBASE(0x82842c8);
 inline const uintptr_t TaskSchedulerStackBudget64 = REBASE(0x82842b0);
-inline const uintptr_t TaskSchedulerTargetFps = REBASE(0x8284268);
+inline const uintptr_t TaskSchedulerTargetFps = REBASE(0x86DC010);
 inline const uintptr_t TaskSchedulerTaskMaxStackSizeBytes = REBASE(0x82844d8);
 inline const uintptr_t TaskSchedulerTasksDefaultMaxCountPerCycle = REBASE(0x82843d0);
 inline const uintptr_t TaskSchedulerTasksDefaultMaxTimeMsPerCycle = REBASE(0x82843a0);
