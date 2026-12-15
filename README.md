@@ -1,6 +1,6 @@
 ![banner](@ezanism.gif)
 
-updated to 0.750 (version-70bb79661b974de9) (thanks to angek0870)
+Update to Roblox 0.751 (version-219ebb0408944973) (thanks again to angek0870 :3)
 
 credit : nil(nildadev), 27km(32mms), vinyx(rqxcq), angek(angek0870), skidding hq server and etc
 
