@@ -1,4 +1,4 @@
-// Source: hyperion_win_live_client_version-70bb79661b974de9.txt
+// version-219ebb0408944973 (0.751.0.7511587) offsets (Credoxy/Achilles dumps)
 #pragma once
 #include <Windows.h>
 
@@ -39,41 +39,41 @@ struct debugger_result_t
 
 namespace ClientOffsets
 {
-const uintptr_t Print = REBASE(0x1D4F3E0);
-const uintptr_t RawScheduler = REBASE(0x9AAE938);
-const uintptr_t OpcodeLookupTable = REBASE(0x76A9B20);
+const uintptr_t Print = REBASE(0x1DA75D0);
+const uintptr_t RawScheduler = REBASE(0x9C22AF8);
+const uintptr_t OpcodeLookupTable = REBASE(0x77E8880);
 const uintptr_t AppdataInfoState = 0x380;
 const uintptr_t AppdataInfo = REBASE(0x14E5F20);
 const uintptr_t SingleSurfaceApp = REBASE(0x86018F8);
-const uintptr_t LuaVMLoad = REBASE(0x1FA1560);
-const uintptr_t FireMouseClick = REBASE(0x4355DC0);
-const uintptr_t FireRightMouseClick = REBASE(0x4355F60);
+const uintptr_t LuaVMLoad = REBASE(0x200D0D0);
+const uintptr_t FireMouseClick = REBASE(0x4731320);
+const uintptr_t FireRightMouseClick = REBASE(0x47314C0);
 
-const uintptr_t FireMouseHoverEnter = REBASE(0x4357330);
-const uintptr_t FireMouseHoverLeave = REBASE(0x43574D0);
+const uintptr_t FireMouseHoverEnter = REBASE(0x4732890);
+const uintptr_t FireMouseHoverLeave = REBASE(0x4732A30);
 
-const uintptr_t FireTouchInterest = REBASE(0x1527330);
-const uintptr_t FireProximityPrompt = REBASE(0x36E6440);
+const uintptr_t FireTouchInterest = REBASE(0x155F4D0);
+const uintptr_t FireProximityPrompt = REBASE(0x3B5CC00);
 
-const uintptr_t TaskDefer = REBASE(0x213C800);
+const uintptr_t TaskDefer = REBASE(0x21ABD00);
 
-const uintptr_t ScriptContextResume = REBASE(0x207BFB0);
-const uintptr_t GetScriptVMState = REBASE(0x1FACE60);
-const uintptr_t CastArgs = REBASE(0x1EFBC30);
+const uintptr_t ScriptContextResume = REBASE(0x20E9FD0);
+const uintptr_t GetScriptVMState = REBASE(0x2018B00);
+const uintptr_t CastArgs = REBASE(0x1F670D0);
 
 namespace InstanceBridge
 {
-const uintptr_t Push = REBASE(0x1F91900);
+const uintptr_t Push = REBASE(0x1FFD4C0);
 }
 
 namespace RobloxProperty
 {
-const uintptr_t GetProperty = REBASE(0x1D8CEB0);
-const uintptr_t KTable = REBASE(0x88EFD30);
-const uintptr_t NameManagerPtr = REBASE(0x8975CF8);
-const uintptr_t InternPropertyName = REBASE(0x30808E0);
-const uintptr_t LookupPropertyName = REBASE(0x3080CF0);
-const uintptr_t OperatorDelete = REBASE(0x4EC5090);
+const uintptr_t GetProperty = REBASE(0x1DEAD50);
+const uintptr_t KTable = REBASE(0x8A62AC0);
+const uintptr_t NameManagerPtr = 0; // 0.751 intern wrapper loads its name manager itself
+const uintptr_t InternPropertyName = REBASE(0x34F52B0); // ClassDescriptor::HashLookUp(name) -> interned name node
+const uintptr_t LookupPropertyName = REBASE(0x34F52B0);
+const uintptr_t OperatorDelete = REBASE(0x4F93FA0);
 constexpr uintptr_t PropertyMapOffset = 0x1E8;
 constexpr uintptr_t NameId = 0x20;
 constexpr uint32_t MaxNameId = 0x4000;
@@ -112,9 +112,9 @@ constexpr uintptr_t LiveRefValueRef = 0x34;
 
 namespace RobloxThread
 {
-const uintptr_t IdentityPtr = REBASE(0x8920778);
+const uintptr_t IdentityPtr = REBASE(0x8A92788);
 const uintptr_t GetTlsPointer = REBASE(0x8840);
-const uintptr_t GetCapabilities = REBASE(0x1D8EB40);
+const uintptr_t GetCapabilities = REBASE(0x1DEC9E0);
 constexpr uintptr_t IdentityStructIdentity = 0x0;
 constexpr uintptr_t IdentityStructCapabilities = 0x28;
 constexpr uintptr_t IdentityStructCapabilityResolver = 0x30;
@@ -122,9 +122,9 @@ constexpr uintptr_t IdentityStructCapabilityResolver = 0x30;
 
 namespace Flags
 {
-const uintptr_t LockViolationInstanceCrash = REBASE(0x859EC70);
-const uintptr_t LockViolationScriptCrash = REBASE(0x8551E58);
-const uintptr_t TaskSchedulerTargetFps = REBASE(0x8568BD0);
+const uintptr_t LockViolationInstanceCrash = REBASE(0x7369A20);
+const uintptr_t LockViolationScriptCrash = REBASE(0x6BC2E98);
+const uintptr_t TaskSchedulerTargetFps = REBASE(0x86DC010);
 } // namespace Flags
 
 namespace Bytecode
@@ -134,44 +134,44 @@ constexpr unsigned OpcodeWireMultiplier = 227;
 
 namespace Luau
 {
-const uintptr_t Luau_Execute = REBASE(0x247A490);
-const uintptr_t LuaO_NilObject = REBASE(0x6AE6FB8);
-const uintptr_t LuaH_DummyNode = REBASE(0x6AE6E70);
-const uintptr_t LuaC_Step = REBASE(0x2464BB0);
+const uintptr_t Luau_Execute = REBASE(0x24F7560);
+const uintptr_t LuaO_NilObject = REBASE(0x6C1B2C8);
+const uintptr_t LuaH_DummyNode = REBASE(0x6C1B180);
+const uintptr_t LuaC_Step = REBASE(0x24E19C0);
 const uintptr_t GcStep = REBASE(0x2464940);
 const uintptr_t Freeobj = REBASE(0x2463260);
-const uintptr_t Luau_Load = REBASE(0x24681C0);
+const uintptr_t Luau_Load = REBASE(0x24E5000);
 } // namespace Luau
 
-const uintptr_t LuaD_throw = REBASE(0x244A3F0);
-const uintptr_t luaF_freeproto = REBASE(0x24D6600);
+const uintptr_t LuaD_throw = REBASE(0x24C6E90);
+const uintptr_t luaF_freeproto = REBASE(0x2552440);
 const uintptr_t luaF_newproto = REBASE(0x24D5780);
-const uintptr_t luaL_argerrorL = REBASE(0x2452B40);
+const uintptr_t luaL_argerrorL = REBASE(0x24CF6E0);
 const uintptr_t currfuncname = REBASE(0x2452AC0);
-const uintptr_t luaG_runerrorL = REBASE(0x2466370);
+const uintptr_t luaG_runerrorL = REBASE(0x24E3180);
 const uintptr_t luaO_pushvfstring = REBASE(0x24EC910);
 const uintptr_t luaD_rawrunprotected = REBASE(0x244A3C0);
 const uintptr_t luaA_toobject = REBASE(0x2444450);
 const uintptr_t lua_pushvfstring = REBASE(0x2445870);
-const uintptr_t pseudo2addr = REBASE(0x2444390);
+const uintptr_t pseudo2addr = REBASE(0x24C0D90);
 const uintptr_t lua_clock = REBASE(0x24D0AA0);
 
 namespace LuaError
 {
-const uintptr_t readonlyerror = REBASE(0x24658A0);
-const uintptr_t methoderror = REBASE(0x2465860);
-const uintptr_t indexerror = REBASE(0x2465760);
-const uintptr_t ordererror = REBASE(0x24656E0);
+const uintptr_t readonlyerror = REBASE(0x24E26B0);
+const uintptr_t methoderror = REBASE(0x24E2670);
+const uintptr_t indexerror = REBASE(0x24E2570);
+const uintptr_t ordererror = REBASE(0x24E24F0);
 const uintptr_t forerrorL = REBASE(0x24655B0);
 } // namespace LuaError
 
-const uintptr_t newpage = REBASE(0x24D1340);
+const uintptr_t newpage = REBASE(0x254D030);
 const uintptr_t newclasspage = REBASE(0x24D1CB0);
 const uintptr_t freeclasspage = REBASE(0x24D1160);
 const uintptr_t freeblock = REBASE(0x24D0B70);
 const uintptr_t luaM_free = REBASE(0x24D0C30);
 const uintptr_t luaM_freegco = REBASE(0x24D0CE0);
-const uintptr_t luaM_visitgco = REBASE(0x24D0ED0);
+const uintptr_t luaM_visitgco = REBASE(0x254CBE0);
 const uintptr_t luaM_toobig = REBASE(0x24D0B40);
 
 namespace Signal
@@ -263,14 +263,14 @@ const uintptr_t Children = 0x70;
 const uintptr_t InstanceSubobject = 0x1F0;
 const uintptr_t PlaceId = 0x1A8;
 const uintptr_t FakeDataModelToDataModel = 0x1F8;
-const uintptr_t FakeDataModelPointer = REBASE(0x9B1EF88);
+const uintptr_t FakeDataModelPointer = REBASE(0x9C92450);
 const uintptr_t InParallelPhase = 0x58D;
 } // namespace DataModel
 
 namespace ScriptContext
 {
-const uintptr_t Face = 0xA60;
-const uintptr_t RequireBypass = 0xBE0;
+const uintptr_t Face = 0xA78;
+const uintptr_t RequireBypass = 0xB58;
 const uintptr_t DataModel = 0x100;
 const uintptr_t ModuleLoader = 0xA90;
 const uintptr_t StartedModules = 0xAC8;
@@ -328,7 +328,7 @@ const uintptr_t OptionalCoordinateFrameDtor = REBASE(0x1D722D0);
 const uintptr_t IdentityCoordinateFrame = REBASE(0x6A845A8);
 const uintptr_t OptionalCoordinateFrameEngaged = 0x2;
 const uintptr_t OptionalCoordinateFrameTagMask = 0x3;
-const uintptr_t NetAssetRefRelease = REBASE(0x1D81160);
+const uintptr_t NetAssetRefRelease = REBASE(0x1DDF010);
 const uintptr_t NetAssetRefHandleGuid = 0x10;
 const uintptr_t NetAssetRefHandleType = 0x20;
 const uintptr_t NetAssetManagerGet = REBASE(0x1D816C0);
@@ -340,7 +340,7 @@ const uintptr_t SharedRepWeakCount = 0xC;
 const uintptr_t PushContent = REBASE(0x1F5B8C0);
 const uintptr_t ContentSourcePayload = 0x10;
 const uintptr_t FacsControlsVector = 0x20;
-const uintptr_t StringTidy = REBASE(0x771920);
+const uintptr_t StringTidy = REBASE(0x76FD80);
 const uintptr_t FloatVectorTidy = REBASE(0x770500);
 const uintptr_t SharedCountRelease = REBASE(0x754120);
 constexpr uint32_t ContentSourceTypeMax = 4;
@@ -372,7 +372,7 @@ const uintptr_t HeaderBitmap = 0x18;
 const uintptr_t SlotStride = 0x50;
 const uintptr_t SlotKey = 0x0;
 const uintptr_t SlotValue = 0x20;
-const uintptr_t Destroy = REBASE(0xAD2E60);
+const uintptr_t Destroy = REBASE(0xCB6200);
 } // namespace AssetContentMap
 
 namespace RemoteEvent
@@ -440,7 +440,7 @@ const uintptr_t DeviceToSwapChain = 0x80;
 
 namespace RakNet
 {
-const uintptr_t PeerVTable = REBASE(0x744FDF0);
+const uintptr_t PeerVTable = REBASE(0x75B0A90);
 const int VTableSlotCount = 128;
 const int SendSlot = 25;
 const uint32_t JobToPeerOff = 0x1E0;
@@ -450,14 +450,14 @@ constexpr const char* JobNameRecv = "Net PacketReceive";
 
 namespace RbxTransport
 {
-const uintptr_t ConnVTable = REBASE(0x74B6E80);
+const uintptr_t ConnVTable = REBASE(0x76192B8);
 const int VTableSlotCount = 28;
 
 const int SendSlot = 7;
 const int SendRawSlot = 6;
 
-const uintptr_t Send = REBASE(0x418A150);
-const uintptr_t SendRaw = REBASE(0x4189E70);
+const uintptr_t Send = REBASE(0x45EC620);
+const uintptr_t SendRaw = REBASE(0x45EC620);
 
 const int ConnShadowSlots = 29;
 
@@ -500,15 +500,15 @@ const uintptr_t Release = REBASE(0x82FDF0);
 
 namespace Flags
 {
-const uintptr_t Registry = REBASE(0x897EB28);
-const uintptr_t ValueGetSetIntVftable = REBASE(0x753ECD0);
-const uintptr_t ValueGetSetDynamicIntVftable = REBASE(0x753EBB8);
-const uintptr_t ValueGetSetStringVftable = REBASE(0x753EF00);
-const uintptr_t ValueGetSetBoolVftable = REBASE(0x753F018);
-const uintptr_t ValueGetSetDynamicBoolVftable = REBASE(0x753EAA0);
+const uintptr_t Registry = REBASE(0x8B03B58);
+const uintptr_t ValueGetSetIntVftable = REBASE(0x767A008);
+const uintptr_t ValueGetSetDynamicIntVftable = REBASE(0x7679A90);
+const uintptr_t ValueGetSetStringVftable = REBASE(0x7679EF0);
+const uintptr_t ValueGetSetBoolVftable = REBASE(0x7679CC0);
+const uintptr_t ValueGetSetDynamicBoolVftable = REBASE(0x7679BA8);
 const uintptr_t ValueGetSetChannelVftable = REBASE(0x753EDE8);
-const uintptr_t UseRbxTransportClient = REBASE(0x8581128);
-const uintptr_t RakNetFallbackToRbxTransport = REBASE(0x8595498);
+const uintptr_t UseRbxTransportClient = REBASE(0x86F2570);
+const uintptr_t RakNetFallbackToRbxTransport = REBASE(0x871E800);
 namespace Reg
 {
 constexpr uintptr_t ListHead = 0x8;
@@ -537,16 +537,16 @@ const uintptr_t GetObjectTypeName = REBASE(0x24E0570);
 const uintptr_t GetObjectTypeNameString = REBASE(0x24E03E0);
 const uintptr_t GetLine = REBASE(0x2465260);
 } // namespace Luau
-const uintptr_t ConnectionDisconnect = REBASE(0x1F6C6E0);
+const uintptr_t ConnectionDisconnect = REBASE(0x1FD8060);
 
 namespace Security
 {
-inline constexpr uintptr_t LuauLoadDtcPatch = 0x24683b0;
+inline constexpr uintptr_t LuauLoadDtcPatch = 0x24E51F0;
 }
-const uintptr_t OpcodeDecodeTable = REBASE(0x76ACFA0);
+const uintptr_t OpcodeDecodeTable = REBASE(0x77EBDF0);
 } // namespace ClientOffsets
 
 namespace ClientBuild
 {
-inline constexpr const char* Version = "version-70bb79661b974de9";
+inline constexpr const char* Version = "version-219ebb0408944973";
 }

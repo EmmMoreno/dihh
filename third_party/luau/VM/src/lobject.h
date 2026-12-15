@@ -18,8 +18,8 @@ typedef union GCObject GCObject;
 */
 // clang-format off
 #define CommonHeader \
-    uint8_t memcat; \
     uint8_t tt; \
+    uint8_t memcat; \
     uint8_t marked
 // clang-format on
 
@@ -365,41 +365,41 @@ enum ProtoExecFlag
 // clang-format off
 struct Proto {
     CommonHeader; // 0x0
-    uint8_t maxstacksize; // 0x3
-    uint8_t numparams; // 0x4
-    uint8_t is_vararg; // 0x5
-    uint8_t nups; // 0x6
-    uint8_t flags; // 0x7
-    PROTO_SOURCE_ENC<TString*> source; // 0x8
-    PROTO_LINEINFO_ENC<uint8_t*> lineinfo; // 0x10
-    PROTO_DEBUGINSN_ENC<uint8_t*> debuginsn; // 0x18
-    uint32_t execcount; // 0x20
+    uint8_t is_vararg; // 0x3
+    uint8_t maxstacksize; // 0x4
+    uint8_t nups; // 0x5
+    uint8_t flags; // 0x6
+    uint8_t numparams; // 0x7
+    void* execdata; // 0x8
+    uintptr_t exectarget; // 0x10
+    struct Proto** p; // 0x18
+    PROTO_LINEINFO_ENC<uint8_t*> lineinfo; // 0x20
+    uint32_t execcount; // 0x28
     char gap_1[0x4];
-    PROTO_USERDATA_ENC<uint64_t*> userdata; // 0x28
-    PROTO_TYPEINFO_ENC<uint8_t*> typeinfo; // 0x30
-    uint8_t execflags; // 0x38
+    PROTO_ABSLINEINFO_ENC<int*> abslineinfo; // 0x30
+    GCObject* gclist; // 0x38
+    PROTO_DEBUGNAME_ENC<TString*> debugname; // 0x40
+    TValue* k; // 0x48
+    Instruction* code; // 0x50
+    const Instruction* codeentry; // 0x58
+    uint8_t execflags; // 0x60
     char gap_0[0x7];
-    PROTO_LOCVARS_ENC<struct LocVar*> locvars; // 0x40
-    PROTO_DEBUGNAME_ENC<TString*> debugname; // 0x48
-    void* execdata; // 0x50
-    uintptr_t exectarget; // 0x58
-    TValue* k; // 0x60
-    Instruction* code; // 0x68
-    PROTO_ABSLINEINFO_ENC<int*> abslineinfo; // 0x70
-    PROTO_UPVALUES_ENC<TString**> upvalues; // 0x78
-    const Instruction* codeentry; // 0x80
-    GCObject* gclist; // 0x88
-    struct Proto** p; // 0x90
-    int bytecodeid; // 0x98
-    int sizep; // 0x9C
-    int sizeupvalues; // 0xA0
-    int linegaplog2; // 0xA4
-    int sizek; // 0xA8
-    int sizelineinfo; // 0xAC
-    int linedefined; // 0xB0
-    int sizecode; // 0xB4
-    int sizetypeinfo; // 0xB8
-    int sizelocvars; // 0xBC
+    PROTO_SOURCE_ENC<TString*> source; // 0x68
+    PROTO_USERDATA_ENC<uint64_t*> userdata; // 0x70
+    PROTO_LOCVARS_ENC<struct LocVar*> locvars; // 0x78
+    PROTO_TYPEINFO_ENC<uint8_t*> typeinfo; // 0x80
+    PROTO_UPVALUES_ENC<TString**> upvalues; // 0x88
+    PROTO_DEBUGINSN_ENC<uint8_t*> debuginsn; // 0x90
+    int sizetypeinfo; // 0x98
+    int sizelocvars; // 0x9C
+    int linedefined; // 0xA0
+    int sizek; // 0xA4
+    int sizelineinfo; // 0xA8
+    int bytecodeid; // 0xAC
+    int sizecode; // 0xB0
+    int sizep; // 0xB4
+    int sizeupvalues; // 0xB8
+    int linegaplog2; // 0xBC
     FeedbackVectorSlot* feedbackvec; // 0xC0
     uint32_t feedbackvecsize; // 0xC8
     uint32_t funid; // 0xCC
@@ -472,16 +472,16 @@ struct UpVal {
 
 struct Closure {
     CommonHeader; // 0x0
-    uint8_t isC; // 0x3
-    uint8_t stacksize; // 0x4
-    uint8_t nupvalues; // 0x5
-    uint8_t preload; // 0x6
+    uint8_t stacksize; // 0x3
+    uint8_t preload; // 0x4
+    uint8_t isC; // 0x5
+    uint8_t nupvalues; // 0x6
     char gap_0[0x1];
     GCObject* gclist; // 0x8
     LuaTable* env; // 0x10
     union {
         struct {
-            CLOSURE_DEBUGNAME_ENC<TString*> debugname; // 0x18
+            TString* debugname; // 0x18
             CLOSURE_CONT_ENC<lua_Continuation> cont; // 0x20
             lua_CFunction f; // 0x28
             TValue upvals[1]; // 0x30
@@ -539,9 +539,9 @@ typedef struct LuaNode
 // clang-format off
 struct LuaTable {
     CommonHeader; // 0x0
-    uint8_t nodemask8; // 0x3
+    uint8_t safeenv; // 0x3
     uint8_t lsizenode; // 0x4
-    uint8_t safeenv; // 0x5
+    uint8_t nodemask8; // 0x5
     uint8_t readonly; // 0x6
     uint8_t tmcache; // 0x7
     int sizearray; // 0x8
@@ -549,10 +549,10 @@ struct LuaTable {
         int lastfree; // 0xC
         int aboundary; // 0xC
     }; // 0xC
-    LuaNode* node; // 0x10
-    TValue* array; // 0x18
-    GCObject* gclist; // 0x20
-    LuaTable* metatable; // 0x28
+    LuaTable* metatable; // 0x10
+    GCObject* gclist; // 0x18
+    LuaNode* node; // 0x20
+    TValue* array; // 0x28
 };
 // clang-format on
 
