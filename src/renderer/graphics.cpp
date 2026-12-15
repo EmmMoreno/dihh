@@ -10,6 +10,7 @@
 #include "renderer/ui/ui.hpp"
 
 #include <imgui/addons/imgui_notify.h>
+#include <intrin.h>
 #include <tlhelp32.h>
 #include <wincodec.h>
 
@@ -611,13 +612,26 @@ get_raw_input_buffer_t org_get_raw_input_buffer = nullptr;
 get_async_key_state_t org_get_async_key_state = nullptr;
 get_key_state_t org_get_key_state = nullptr;
 
+// Address range of Module.dll itself. ImGui's Win32 backend (statically linked
+// into this module) polls GetKeyState for Ctrl/Shift/Alt every frame, so calls
+// coming from our own image must always reach the real functions; only calls
+// from Roblox's code are filtered while the overlay is open.
+uintptr_t g_self_base = 0;
+uintptr_t g_self_end = 0;
+
+__forceinline bool caller_is_overlay()
+{
+    const uintptr_t ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    return ret >= g_self_base && ret < g_self_end;
+}
+
 // Roblox reads mouse and keyboard through Raw Input and polls key state
 // directly, which bypasses WM_* messages entirely. While the overlay is up
 // these user32 hooks report "nothing pressed / no data" so clicks, wheel
 // steps and keystrokes land in ImGui and never reach the game.
 UINT WINAPI hk_get_raw_input_data(HRAWINPUT raw_input, UINT command, LPVOID data, PUINT size, UINT header_size)
 {
-    if (module::core::graphics::c_graphics::show_ui)
+    if (module::core::graphics::c_graphics::show_ui && !caller_is_overlay())
     {
         if (size)
             *size = 0;
@@ -628,7 +642,7 @@ UINT WINAPI hk_get_raw_input_data(HRAWINPUT raw_input, UINT command, LPVOID data
 
 UINT WINAPI hk_get_raw_input_buffer(PRAWINPUT data, PUINT size, UINT header_size)
 {
-    if (module::core::graphics::c_graphics::show_ui)
+    if (module::core::graphics::c_graphics::show_ui && !caller_is_overlay())
     {
         if (size)
             *size = 0;
@@ -639,14 +653,14 @@ UINT WINAPI hk_get_raw_input_buffer(PRAWINPUT data, PUINT size, UINT header_size
 
 SHORT WINAPI hk_get_async_key_state(int vk)
 {
-    if (module::core::graphics::c_graphics::show_ui)
+    if (module::core::graphics::c_graphics::show_ui && !caller_is_overlay())
         return 0;
     return org_get_async_key_state ? org_get_async_key_state(vk) : 0;
 }
 
 SHORT WINAPI hk_get_key_state(int vk)
 {
-    if (module::core::graphics::c_graphics::show_ui)
+    if (module::core::graphics::c_graphics::show_ui && !caller_is_overlay())
         return 0;
     return org_get_key_state ? org_get_key_state(vk) : 0;
 }
@@ -710,6 +724,19 @@ void install_raw_input_hooks()
     std::call_once(once,
                    []()
                    {
+                       HMODULE self_module = nullptr;
+                       if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                              reinterpret_cast<LPCWSTR>(&install_raw_input_hooks), &self_module) &&
+                           self_module)
+                       {
+                           auto* base = reinterpret_cast<uint8_t*>(self_module);
+                           auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+                           auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+                           g_self_base = reinterpret_cast<uintptr_t>(base);
+                           g_self_end = g_self_base + nt->OptionalHeader.SizeOfImage;
+                       }
+
                        HMODULE user32 = GetModuleHandleW(L"user32.dll");
                        if (!user32)
                            return;
