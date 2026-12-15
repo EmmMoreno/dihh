@@ -70,7 +70,7 @@ namespace RobloxProperty
 {
 const uintptr_t GetProperty = REBASE(0x1DEAD50);
 const uintptr_t KTable = REBASE(0x8A62AC0);
-const uintptr_t NameManagerPtr = 0; // 0.751 intern wrapper loads its name manager itself
+const uintptr_t NameManagerPtr = 0;                     // 0.751 intern wrapper loads its name manager itself
 const uintptr_t InternPropertyName = REBASE(0x34F52B0); // ClassDescriptor::HashLookUp(name) -> interned name node
 const uintptr_t LookupPropertyName = REBASE(0x34F52B0);
 const uintptr_t OperatorDelete = REBASE(0x4F93FA0);

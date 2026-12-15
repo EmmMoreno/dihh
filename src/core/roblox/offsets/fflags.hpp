@@ -21,7 +21,8 @@
 #include <string>
 namespace FFlagOffsets
 {
-inline std::string ClientVersion = "version-219ebb0408944973"; // remaining entries are the 0.750 RbxDumperV2 table; only the direct flags below were refreshed for 0.751
+inline std::string ClientVersion = "version-219ebb0408944973"; // remaining entries are the 0.750 RbxDumperV2 table;
+                                                               // only the direct flags below were refreshed for 0.751
 
 namespace FFlagList
 {
