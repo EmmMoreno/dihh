@@ -724,17 +724,14 @@ void install_raw_input_hooks()
     std::call_once(once,
                    []()
                    {
-                       HMODULE self_module = nullptr;
-                       if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                              reinterpret_cast<LPCWSTR>(&install_raw_input_hooks), &self_module) &&
-                           self_module)
+                       // Module.dll is manually mapped, so GetModuleHandleExW does not see it.
+                       // VirtualQuery around one of our own functions gives the mapped region
+                       // that holds our code (including the statically linked ImGui backend).
+                       MEMORY_BASIC_INFORMATION mbi{};
+                       if (VirtualQuery(reinterpret_cast<LPCVOID>(&caller_is_overlay), &mbi, sizeof(mbi)))
                        {
-                           auto* base = reinterpret_cast<uint8_t*>(self_module);
-                           auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-                           auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
-                           g_self_base = reinterpret_cast<uintptr_t>(base);
-                           g_self_end = g_self_base + nt->OptionalHeader.SizeOfImage;
+                           g_self_base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+                           g_self_end = g_self_base + mbi.RegionSize;
                        }
 
                        HMODULE user32 = GetModuleHandleW(L"user32.dll");
