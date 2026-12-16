@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/execution/execution_types.hpp"
+
 #include <Luau/BytecodeBuilder.h>
 #include <Luau/BytecodeUtils.h>
 #include <Luau/Compiler.h>
@@ -14,5 +16,6 @@ namespace Execution
 bool TryGetCachedBytecode(const std::string& Source, std::string& OutBytecode);
 std::string CompileScript(std::string Source, int optimizationLevel = 1);
 void ExecuteBytecode(lua_State* L, const std::string& Bytecode);
+Result ExecuteBytecodeDetailed(lua_State* L, const std::string& Bytecode);
 void ExecuteScript(lua_State* L, std::string Script);
 } // namespace Execution

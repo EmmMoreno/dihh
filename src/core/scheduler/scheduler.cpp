@@ -13,6 +13,7 @@
 #include "client/env/libs/signals/signals.hpp"
 #include "client/env/libs/websocket/websocket.hpp"
 #include "client/env/yielding/yielding.hpp"
+#include "core/autoexec/autoexec.hpp"
 #include "core/diagnostics/log.hpp"
 #include "core/execution/execution.hpp"
 #include "core/features/feature_gates.hpp"
@@ -34,6 +35,7 @@
 #include <imgui/imgui_internal.h>
 
 #include <chrono>
+#include <exception>
 #include <string>
 #include <thread>
 
@@ -333,12 +335,25 @@ static bool IsGameLoaded(uintptr_t Datamodel)
     }
 }
 
+static void InvokeExecutionCallback(const Execution::ResultCallback& Callback, const Execution::Result& Result)
+{
+    if (!Callback)
+        return;
+    try
+    {
+        Callback(Result);
+    }
+    catch (...)
+    {
+    }
+}
+
 // Whole queue per tick: handing out one script per step made a batch of N
 // scripts cost N frames before the last one even loaded.
 static void DrainExecutionQueue(lua_State* L)
 {
     std::vector<std::string> PendingSource;
-    std::vector<std::string> PendingBytecode;
+    std::vector<Shared::CompiledExecutionRequest> PendingBytecode;
     {
         std::lock_guard<std::mutex> lock(Shared::ExecutionRequestsMutex);
         if (!L || (Shared::ExecutionRequests.empty() && Shared::CompiledExecutionRequests.empty()))
@@ -348,16 +363,29 @@ static void DrainExecutionQueue(lua_State* L)
         PendingBytecode.swap(Shared::CompiledExecutionRequests);
     }
 
-    for (const std::string& Bytecode : PendingBytecode)
+    std::vector<std::pair<Execution::ResultCallback, Execution::Result>> Completions;
+    Completions.reserve(PendingBytecode.size());
+    for (auto& Request : PendingBytecode)
     {
-        if (!Bytecode.empty())
-            Execution::ExecuteBytecode(L, Bytecode);
+        if (Request.Bytecode.empty())
+            continue;
+        if (!Request.Callback)
+        {
+            Execution::ExecuteBytecode(L, Request.Bytecode);
+        }
+        else
+        {
+            Execution::Result Result = Execution::ExecuteBytecodeDetailed(L, Request.Bytecode);
+            Completions.emplace_back(std::move(Request.Callback), std::move(Result));
+        }
     }
     for (std::string& Script : PendingSource)
     {
         if (!Script.empty())
             Execution::ExecuteScript(L, std::move(Script));
     }
+    for (auto& Completion : Completions)
+        InvokeExecutionCallback(Completion.first, Completion.second);
 }
 
 int ScriptsHandler(lua_State* L)
@@ -794,10 +822,24 @@ void Reset()
         std::queue<std::function<void()>> empty;
         Shared::YieldQueue.swap(empty);
     }
+    std::vector<Execution::ResultCallback> CancelledCallbacks;
     {
         std::lock_guard<std::mutex> lock(Shared::ExecutionRequestsMutex);
         Shared::ExecutionRequests.clear();
+        for (auto& Request : Shared::CompiledExecutionRequests)
+        {
+            if (Request.Callback)
+                CancelledCallbacks.push_back(std::move(Request.Callback));
+        }
         Shared::CompiledExecutionRequests.clear();
+    }
+    if (!CancelledCallbacks.empty())
+    {
+        Execution::Result Cancelled;
+        Cancelled.code = Execution::ResultCode::Cancelled;
+        Cancelled.error = "Execution cancelled because the game state reset";
+        for (auto& Callback : CancelledCallbacks)
+            InvokeExecutionCallback(Callback, Cancelled);
     }
     {
         std::lock_guard<std::mutex> lock(g_ArmedTpMutex);
@@ -928,6 +970,10 @@ static bool InitializeGameImpl()
          reinterpret_cast<void*>(ScriptContext), MainThread, Shared::ExploitThread);
 
     DispatchTeleportQueue();
+
+    // Run auto-exec files only after the environment and any queued init
+    // scripts are in place. This happens once per game/DataModel.
+    AutoExec::RunForCurrentGame();
 
     return true;
 }
@@ -1141,7 +1187,7 @@ void task_scheduler::RequestExecution(std::string Script)
             std::lock_guard<std::mutex> lock(Shared::ExecutionRequestsMutex);
             if (gen != Shared::StateGeneration.load(std::memory_order_acquire))
                 return;
-            Shared::CompiledExecutionRequests.push_back(std::move(bytecode));
+            Shared::CompiledExecutionRequests.push_back(Shared::CompiledExecutionRequest{std::move(bytecode), {}});
         })
         .detach();
 }
@@ -1157,7 +1203,71 @@ void task_scheduler::RequestExecutionSync(std::string Script)
     // and runs against a half-initialized environment.
     std::string bytecode = Execution::CompileScript(std::move(Script));
     std::lock_guard<std::mutex> lock(Shared::ExecutionRequestsMutex);
-    Shared::CompiledExecutionRequests.push_back(std::move(bytecode));
+    Shared::CompiledExecutionRequests.push_back(Shared::CompiledExecutionRequest{std::move(bytecode), {}});
+}
+
+void task_scheduler::RequestExecutionTracked(std::string Script, Execution::ResultCallback Callback)
+{
+    if (Script.empty())
+    {
+        Execution::Result Result;
+        Result.code = Execution::ResultCode::CompileFailed;
+        Result.error = "Script is empty";
+        InvokeExecutionCallback(Callback, Result);
+        return;
+    }
+
+    const uint64_t gen = Shared::StateGeneration.load(std::memory_order_acquire);
+    std::thread(
+        [src = std::move(Script), gen, callback = std::move(Callback)]() mutable
+        {
+            // A compiler allocation failure must not terminate the process:
+            // every dispatcher target owns its own result callback.
+            try
+            {
+                std::string bytecode = Execution::CompileScript(std::move(src));
+                if (bytecode.empty() || static_cast<unsigned char>(bytecode[0]) == 0)
+                {
+                    Execution::Result Result;
+                    Result.code = Execution::ResultCode::CompileFailed;
+                    Result.error = bytecode.size() > 1
+                                       ? bytecode.substr(1)
+                                       : (bytecode.empty() ? "compiler returned empty bytecode" : "compilation failed");
+                    InvokeExecutionCallback(callback, Result);
+                    return;
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(Shared::ExecutionRequestsMutex);
+                    if (gen == Shared::StateGeneration.load(std::memory_order_acquire))
+                    {
+                        Shared::CompiledExecutionRequests.push_back(
+                            Shared::CompiledExecutionRequest{std::move(bytecode), std::move(callback)});
+                        return;
+                    }
+                }
+
+                Execution::Result Result;
+                Result.code = Execution::ResultCode::Cancelled;
+                Result.error = "Execution cancelled because the game state reset";
+                InvokeExecutionCallback(callback, Result);
+            }
+            catch (const std::exception& error)
+            {
+                Execution::Result Result;
+                Result.code = Execution::ResultCode::CompileFailed;
+                Result.error = std::string("compiler exception: ") + error.what();
+                InvokeExecutionCallback(callback, Result);
+            }
+            catch (...)
+            {
+                Execution::Result Result;
+                Result.code = Execution::ResultCode::CompileFailed;
+                Result.error = "compiler raised an unknown exception";
+                InvokeExecutionCallback(callback, Result);
+            }
+        })
+        .detach();
 }
 
 uintptr_t task_scheduler::GetJobByTypeName(const std::string& TypeName, uintptr_t DataModel)

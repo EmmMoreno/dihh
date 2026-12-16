@@ -87,9 +87,6 @@ void TcpServer()
     SOCKET ListenSocket = INVALID_SOCKET;
     SOCKET ClientSocket = INVALID_SOCKET;
 
-    g_token = GenerateToken();
-    WriteTokenFile(g_token);
-
     addrinfo Hints{};
     addrinfo* Result = nullptr;
 
@@ -130,6 +127,13 @@ void TcpServer()
         WSACleanup();
         return;
     }
+
+    // Only publish the legacy shared token after this instance owns the fixed
+    // port. A second injected client fails the bind above and must never
+    // overwrite the first client's token; it is reachable through its
+    // per-instance control channel registered by Instances::Initialize().
+    g_token = GenerateToken();
+    WriteTokenFile(g_token);
 
     LOGF("Communication", "Listening on %s:%s", ModuleInfo::CommHost, ModuleInfo::CommPort);
 
