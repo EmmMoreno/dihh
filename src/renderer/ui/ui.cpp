@@ -4911,7 +4911,7 @@ void module::core::graphics::ui::c_ui::draw()
 
             const float small_sz = 12.0f * scale;
             dl->AddText(GetFont(), small_sz, ImVec2(origin.x + 16.0f * scale, sb_y + (statusbar_h - small_sz) * 0.5f),
-                        kTextSecondary, "orion");
+                        kTextSecondary, "ORION");
 
             if (active_view == 0 && active_tab >= 0 && active_tab < static_cast<int>(editor_tabs.size()))
             {
