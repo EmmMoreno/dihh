@@ -1,5 +1,6 @@
 #include "client/env/libs/emu/emu.hpp"
 #include "client/env/libs/raknet/raknet.hpp"
+#include "core/autoexec/autoexec.hpp"
 #include "core/communication/communication.hpp"
 #include "core/diagnostics/crash_handler.hpp"
 #include "core/diagnostics/log.hpp"
@@ -7,6 +8,7 @@
 #include "core/emulator/emu_bridge.hpp"
 #include "core/features/feature_gates.hpp"
 #include "core/globals.hpp"
+#include "core/instances/instance_manager.hpp"
 #include "core/module_info.hpp"
 #include "core/roblox/offsets/client.hpp"
 #include "core/scheduler/scheduler.hpp"
@@ -88,7 +90,10 @@ void MainThread(HMODULE hModule)
             std::filesystem::create_directories(Shared::workspace_folder, ec);
     }
 
+    AutoExec::Initialize();
+
     Communication::Initialize();
+    Instances::Initialize();
 
     TpHandler::Initialize();
 

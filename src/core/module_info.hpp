@@ -3,7 +3,7 @@
 #include "core/roblox/security/xorstr.hpp"
 
 #ifndef ORION_VERSION
-#define ORION_VERSION "1.3.3"
+#define ORION_VERSION "1.3.4"
 #endif
 
 namespace ModuleInfo
@@ -41,4 +41,5 @@ inline constexpr const char* DecompilerProbeUrl = "http://127.0.0.1:3000/";
 // Environment & paths
 inline const char* HiddenGuiName = XORSTR_STATIC("OrionHiddenGui");
 inline constexpr const char* WorkspaceSubdir = "workspace";
+inline constexpr const char* AutoExecSubdir = "autoexec";
 } // namespace ModuleInfo

@@ -1,4 +1,6 @@
 #pragma once
+#include "core/execution/execution_types.hpp"
+
 #include <lgc.h>
 #include <lstate.h>
 
@@ -48,8 +50,14 @@ inline int RobloxPcallRef = LUA_NOREF;
 inline std::atomic<uint64_t> StateGeneration{0};
 inline std::atomic<uintptr_t> HiddenGuiPtr{0};
 inline std::atomic<int> HiddenGuiRef{LUA_NOREF};
+struct CompiledExecutionRequest
+{
+    std::string Bytecode;
+    Execution::ResultCallback Callback;
+};
+
 inline std::vector<std::string> ExecutionRequests;
-inline std::vector<std::string> CompiledExecutionRequests;
+inline std::vector<CompiledExecutionRequest> CompiledExecutionRequests;
 inline std::mutex ExecutionRequestsMutex;
 inline std::vector<std::string> TeleportQueue;
 
