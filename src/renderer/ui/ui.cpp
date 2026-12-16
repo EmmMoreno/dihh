@@ -728,14 +728,14 @@ void apply_oled_lua_palette(TextEditor& editor)
     // (RobloxDefault preset): pink keywords, green strings, cyan builtins,
     // yellow function names, blue properties and orange numbers/literals.
     TextEditor::Palette pal = TextEditor::GetDarkPalette();
-    pal[static_cast<int>(TextEditor::PaletteIndex::Default)] = IM_COL32(204, 204, 204, 255);      // #CCCCCC
-    pal[static_cast<int>(TextEditor::PaletteIndex::Keyword)] = IM_COL32(248, 109, 124, 255);      // #F86D7C
-    pal[static_cast<int>(TextEditor::PaletteIndex::Number)] = IM_COL32(255, 198, 0, 255);         // #FFC600
-    pal[static_cast<int>(TextEditor::PaletteIndex::String)] = IM_COL32(173, 241, 149, 255);       // #ADF195
-    pal[static_cast<int>(TextEditor::PaletteIndex::CharLiteral)] = IM_COL32(173, 241, 149, 255);  // #ADF195
-    pal[static_cast<int>(TextEditor::PaletteIndex::Punctuation)] = IM_COL32(204, 204, 204, 255);  // #CCCCCC
-    pal[static_cast<int>(TextEditor::PaletteIndex::Preprocessor)] = IM_COL32(204, 204, 204, 255); // #CCCCCC
-    pal[static_cast<int>(TextEditor::PaletteIndex::Identifier)] = IM_COL32(204, 204, 204, 255);   // #CCCCCC
+    pal[static_cast<int>(TextEditor::PaletteIndex::Default)] = IM_COL32(204, 204, 204, 255);         // #CCCCCC
+    pal[static_cast<int>(TextEditor::PaletteIndex::Keyword)] = IM_COL32(248, 109, 124, 255);         // #F86D7C
+    pal[static_cast<int>(TextEditor::PaletteIndex::Number)] = IM_COL32(255, 198, 0, 255);            // #FFC600
+    pal[static_cast<int>(TextEditor::PaletteIndex::String)] = IM_COL32(173, 241, 149, 255);          // #ADF195
+    pal[static_cast<int>(TextEditor::PaletteIndex::CharLiteral)] = IM_COL32(173, 241, 149, 255);     // #ADF195
+    pal[static_cast<int>(TextEditor::PaletteIndex::Punctuation)] = IM_COL32(204, 204, 204, 255);     // #CCCCCC
+    pal[static_cast<int>(TextEditor::PaletteIndex::Preprocessor)] = IM_COL32(204, 204, 204, 255);    // #CCCCCC
+    pal[static_cast<int>(TextEditor::PaletteIndex::Identifier)] = IM_COL32(204, 204, 204, 255);      // #CCCCCC
     pal[static_cast<int>(TextEditor::PaletteIndex::KnownIdentifier)] = IM_COL32(132, 214, 247, 255); // #84D6F7
     pal[static_cast<int>(TextEditor::PaletteIndex::PreprocIdentifier)] = IM_COL32(204, 204, 204, 255);
     pal[static_cast<int>(TextEditor::PaletteIndex::Comment)] = IM_COL32(102, 102, 102, 255);          // #666666
@@ -2883,8 +2883,9 @@ bool browser_button(const char* id, const char* label, float w, float h, bool pr
     }
 
     const ImVec2 text = ImGui::CalcTextSize(label);
-    const ImU32 fg = !enabled ? kTextMuted
-                              : primary ? IM_COL32(14, 14, 16, 255) : mix_color(kTextSecondary, kTextPrimary, t);
+    const ImU32 fg = !enabled  ? kTextMuted
+                     : primary ? IM_COL32(14, 14, 16, 255)
+                               : mix_color(kTextSecondary, kTextPrimary, t);
     dl->AddText(ImVec2(p.x + (w - text.x) * 0.5f, p.y + (h - text.y) * 0.5f), fg, label);
     return clicked && enabled;
 }
@@ -2928,7 +2929,8 @@ float accent_btn_width(const char* label, float scale, bool with_icon = false)
 }
 
 // Primary action button: light gradient surface with dark content.
-bool accent_btn(const char* id, const char* label, float height, float scale, bool with_icon = false, bool enabled = true)
+bool accent_btn(const char* id, const char* label, float height, float scale, bool with_icon = false,
+                bool enabled = true)
 {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -3027,7 +3029,8 @@ float chip_btn_width(const char* label, float scale)
 }
 
 // Compact labelled action used inside cards and output toolbars.
-bool chip_btn(const char* id, const char* label, float scale, bool primary = false, bool danger = false, bool enabled = true)
+bool chip_btn(const char* id, const char* label, float scale, bool primary = false, bool danger = false,
+              bool enabled = true)
 {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -3052,16 +3055,16 @@ bool chip_btn(const char* id, const char* label, float scale, bool primary = fal
     }
     else
     {
-        const ImU32 bg = enabled ? mix_color(IM_COL32(30, 30, 34, 255), IM_COL32(44, 44, 50, 255), t)
-                                : IM_COL32(24, 24, 27, 255);
+        const ImU32 bg =
+            enabled ? mix_color(IM_COL32(30, 30, 34, 255), IM_COL32(44, 44, 50, 255), t) : IM_COL32(24, 24, 27, 255);
         dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), bg, round);
         dl->AddRect(p, ImVec2(p.x + w, p.y + h), mix_color(kBorder, kBorderStrong, t), round);
     }
 
-    const ImU32 fg = !enabled ? kTextMuted
-                              : primary ? IM_COL32(14, 14, 16, 255)
-                                        : danger ? mix_color(IM_COL32(224, 122, 114, 255), IM_COL32(250, 146, 138, 255), t)
-                                                 : mix_color(kTextSecondary, kTextPrimary, t);
+    const ImU32 fg = !enabled  ? kTextMuted
+                     : primary ? IM_COL32(14, 14, 16, 255)
+                     : danger  ? mix_color(IM_COL32(224, 122, 114, 255), IM_COL32(250, 146, 138, 255), t)
+                               : mix_color(kTextSecondary, kTextPrimary, t);
     dl->AddText(ImVec2(p.x + (w - ts.x) * 0.5f, p.y + (h - ts.y) * 0.5f), fg, label);
     return clicked && enabled;
 }
@@ -3074,7 +3077,8 @@ bool tile_icon_btn(const char* id, vec_icon icon, float size, float scale, const
     const bool clicked = ImGui::InvisibleButton(id, ImVec2(size, size));
     const bool hovered = ImGui::IsItemHovered();
     const float t = smooth_value(id, hovered ? 1.0f : 0.0f, 20.0f);
-    dl->AddRectFilled(p, ImVec2(p.x + size, p.y + size), mix_color(kInputBg, IM_COL32(30, 30, 34, 255), t), 8.0f * scale);
+    dl->AddRectFilled(p, ImVec2(p.x + size, p.y + size), mix_color(kInputBg, IM_COL32(30, 30, 34, 255), t),
+                      8.0f * scale);
     dl->AddRect(p, ImVec2(p.x + size, p.y + size), mix_color(kBorder, kBorderStrong, t), 8.0f * scale);
     draw_vec_icon(dl, icon, ImVec2(p.x + size * 0.5f, p.y + size * 0.5f), 14.0f * scale,
                   mix_color(kTextSecondary, kTextPrimary, t));
@@ -3110,8 +3114,8 @@ float nav_btn_width(const char* label, float scale)
     return 12.0f * scale * 2.0f + 15.0f * scale + 7.0f * scale + ImGui::CalcTextSize(label).x;
 }
 
-bool nav_pill_btn(const char* id, bool atlas, int atlas_icon, vec_icon v_icon, const char* label, float height, float scale,
-                  bool active)
+bool nav_pill_btn(const char* id, bool atlas, int atlas_icon, vec_icon v_icon, const char* label, float height,
+                  float scale, bool active)
 {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 p = ImGui::GetCursorScreenPos();
@@ -3261,8 +3265,8 @@ void module::core::graphics::ui::c_ui::draw()
             const float pill_y = origin.y + (topbar_h - pill_h) * 0.5f;
             dl->AddRectFilled(ImVec2(pill_x, pill_y), ImVec2(pill_x + pill_w, pill_y + pill_h),
                               IM_COL32(255, 255, 255, 8), pill_h * 0.5f);
-            dl->AddRect(ImVec2(pill_x, pill_y), ImVec2(pill_x + pill_w, pill_y + pill_h),
-                        IM_COL32(255, 255, 255, 20), pill_h * 0.5f);
+            dl->AddRect(ImVec2(pill_x, pill_y), ImVec2(pill_x + pill_w, pill_y + pill_h), IM_COL32(255, 255, 255, 20),
+                        pill_h * 0.5f);
             dl->AddText(GetFont(), pill_sz, ImVec2(pill_x + 8.0f * scale, pill_y + (pill_h - ver_ts.y) * 0.5f),
                         kTextSecondary, ModuleInfo::VersionLabel);
 
@@ -3271,8 +3275,7 @@ void module::core::graphics::ui::c_ui::draw()
             {
                 const float dot_x = pill_x + pill_w + 14.0f * scale;
                 dl->AddCircleFilled(ImVec2(dot_x, origin.y + topbar_h * 0.5f), 3.0f * scale, kGreen);
-                dl->AddText(GetFont(), pill_sz,
-                            ImVec2(dot_x + 8.0f * scale, origin.y + (topbar_h - ver_ts.y) * 0.5f),
+                dl->AddText(GetFont(), pill_sz, ImVec2(dot_x + 8.0f * scale, origin.y + (topbar_h - ver_ts.y) * 0.5f),
                             IM_COL32(150, 216, 172, 255), update_status.c_str());
             }
 
@@ -3543,8 +3546,7 @@ void module::core::graphics::ui::c_ui::draw()
 
                     SetCursorScreenPos(ImVec2(bx, by));
                     if (ghost_btn("##act_save", vec_icon::save, "Save", scale) && can_run)
-                        launch_save_file_dialog(editor_tabs[active_tab].name,
-                                                editor_tabs[active_tab].editor.GetText());
+                        launch_save_file_dialog(editor_tabs[active_tab].name, editor_tabs[active_tab].editor.GetText());
                     bx += ghost_btn_width("Save", scale) + 2.0f * scale;
 
                     SetCursorScreenPos(ImVec2(bx, by));
@@ -3713,9 +3715,7 @@ void module::core::graphics::ui::c_ui::draw()
                         sdl->AddRect(ImVec2(x, y), ImVec2(x + w, y + height), kBorder, card_radius);
                     };
                     auto sep = [&](float top)
-                    {
-                        sdl->AddLine(ImVec2(x + card_pad, top), ImVec2(x + w - card_pad, top), kBorder, 1.0f);
-                    };
+                    { sdl->AddLine(ImVec2(x + card_pad, top), ImVec2(x + w - card_pad, top), kBorder, 1.0f); };
                     auto row_text = [&](const char* title, const char* desc, float top)
                     {
                         const float clip_w = w - card_pad * 2.0f - 110.0f * scale;
@@ -3726,8 +3726,8 @@ void module::core::graphics::ui::c_ui::draw()
                             sdl->AddText(ImVec2(x + card_pad, top + 33.0f * scale), kTextMuted, desc);
                         sdl->PopClipRect();
                     };
-                    auto toggle_row = [&](const char* id, const char* title, const char* desc, bool* value, float top,
-                                          bool last)
+                    auto toggle_row =
+                        [&](const char* id, const char* title, const char* desc, bool* value, float top, bool last)
                     {
                         SetCursorScreenPos(ImVec2(x + w - card_pad - toggle_w, top + (row_h - toggle_h) * 0.5f));
                         const bool changed = draw_toggle(id, value, scale);
@@ -3828,7 +3828,8 @@ void module::core::graphics::ui::c_ui::draw()
                             const float by = ry + (header_h - bh) * 0.5f;
                             sdl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + bh), IM_COL32(26, 44, 34, 255),
                                                bh * 0.5f);
-                            sdl->AddRect(ImVec2(bx, by), ImVec2(bx + bw, by + bh), IM_COL32(58, 108, 74, 255), bh * 0.5f);
+                            sdl->AddRect(ImVec2(bx, by), ImVec2(bx + bw, by + bh), IM_COL32(58, 108, 74, 255),
+                                         bh * 0.5f);
                             sdl->AddCircleFilled(ImVec2(bx + 13.0f * scale, by + bh * 0.5f), 3.0f * scale, kGreen);
                             sdl->AddText(ImVec2(bx + 22.0f * scale, by + (bh - bs.y) * 0.5f),
                                          IM_COL32(150, 222, 174, 255), badge);
@@ -3843,8 +3844,7 @@ void module::core::graphics::ui::c_ui::draw()
                                 continue;
                             PushID(flag.name);
                             bool on = emu_api->flag_get(flag.name) > 0;
-                            SetCursorScreenPos(
-                                ImVec2(x + w - card_pad - toggle_w, ry + (flag_h - toggle_h) * 0.5f));
+                            SetCursorScreenPos(ImVec2(x + w - card_pad - toggle_w, ry + (flag_h - toggle_h) * 0.5f));
                             const bool changed = draw_toggle("##emu_flag", &on, scale);
                             const bool hovered = IsItemHovered();
                             PopID();
@@ -4051,8 +4051,7 @@ void module::core::graphics::ui::c_ui::draw()
                                  active ? IM_COL32(72, 72, 80, 255) : mix_color(kBorder, kBorderStrong, ct),
                                  chip_h * 0.5f);
                     bdl->AddText(ImVec2(chip_x + (chip_w - label.x) * 0.5f, chip_y + (chip_h - label.y) * 0.5f),
-                                 active ? kTextPrimary : mix_color(kTextSecondary, kTextPrimary, ct),
-                                 filter_labels[f]);
+                                 active ? kTextPrimary : mix_color(kTextSecondary, kTextPrimary, ct), filter_labels[f]);
                     if (clicked && browser_filter != f)
                     {
                         browser_filter = f;
@@ -4162,8 +4161,8 @@ void module::core::graphics::ui::c_ui::draw()
                     else
                     {
                         char status[96];
-                        snprintf(status, sizeof(status), "%d scripts  ·  ScriptBlox%s", static_cast<int>(visible.size()),
-                                 loading ? "  ·  loading..." : "");
+                        snprintf(status, sizeof(status), "%d scripts  ·  ScriptBlox%s",
+                                 static_cast<int>(visible.size()), loading ? "  ·  loading..." : "");
                         TextDisabled("%s", status);
                         Spacing();
 
@@ -4354,10 +4353,9 @@ void module::core::graphics::ui::c_ui::draw()
                 const ImVec2 s_max(s_x + s_w, s_y + search_h);
                 sdl->AddRectFilled(s_min, s_max, kInputBg, 8.0f * scale);
                 sdl->AddRect(s_min, s_max, kBorder, 8.0f * scale);
-                draw_vec_icon(sdl, vec_icon::search,
-                              ImVec2(s_min.x + 13.0f * scale, (s_min.y + s_max.y) * 0.5f), 11.0f * scale, kTextMuted);
-                SetCursorScreenPos(
-                    ImVec2(s_min.x + 27.0f * scale, s_min.y + (search_h - GetFrameHeight()) * 0.5f));
+                draw_vec_icon(sdl, vec_icon::search, ImVec2(s_min.x + 13.0f * scale, (s_min.y + s_max.y) * 0.5f),
+                              11.0f * scale, kTextMuted);
+                SetCursorScreenPos(ImVec2(s_min.x + 27.0f * scale, s_min.y + (search_h - GetFrameHeight()) * 0.5f));
                 PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f * scale);
                 PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
                 PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
@@ -4454,15 +4452,13 @@ void module::core::graphics::ui::c_ui::draw()
                             ldl->AddLine(ImVec2(c.x + 2.0f * scale, c.y),
                                          ImVec2(c.x - 1.5f * scale, c.y + 3.5f * scale), chev, 1.4f);
                         }
-                        ldl->AddText(GetFont(), cap_sz,
-                                     ImVec2(p.x + 22.0f * scale, p.y + (header_h - cap_sz) * 0.5f),
+                        ldl->AddText(GetFont(), cap_sz, ImVec2(p.x + 22.0f * scale, p.y + (header_h - cap_sz) * 0.5f),
                                      mix_color(kTextSecondary, kTextPrimary, ht), label);
                         char count_buf[16];
                         snprintf(count_buf, sizeof(count_buf), "%d", count);
                         const ImVec2 count_ts = GetFont()->CalcTextSizeA(cap_sz, FLT_MAX, 0.0f, count_buf);
                         ldl->AddText(GetFont(), cap_sz,
-                                     ImVec2(p.x + rw - 8.0f * scale - count_ts.x,
-                                            p.y + (header_h - cap_sz) * 0.5f),
+                                     ImVec2(p.x + rw - 8.0f * scale - count_ts.x, p.y + (header_h - cap_sz) * 0.5f),
                                      kTextMuted, count_buf);
                         if (clicked)
                             *open = !*open;
@@ -4498,8 +4494,8 @@ void module::core::graphics::ui::c_ui::draw()
 
                         draw_lua_logo(ldl, ImVec2(p.x + 22.0f * scale, p.y + row_h * 0.5f), 5.0f * scale,
                                       active ? kTextPrimary : mix_color(kTextMuted, kTextSecondary, hover_t));
-                        ldl->PushClipRect(ImVec2(p.x + 34.0f * scale, p.y),
-                                          ImVec2(r_max.x - 8.0f * scale, p.y + row_h), true);
+                        ldl->PushClipRect(ImVec2(p.x + 34.0f * scale, p.y), ImVec2(r_max.x - 8.0f * scale, p.y + row_h),
+                                          true);
                         ldl->AddText(ImVec2(p.x + 34.0f * scale, p.y + (row_h - GetFontSize()) * 0.5f),
                                      active ? kTextPrimary : mix_color(kTextSecondary, kTextPrimary, hover_t),
                                      item.name.c_str());
@@ -4531,8 +4527,7 @@ void module::core::graphics::ui::c_ui::draw()
                     }
                     y += 6.0f * scale;
 
-                    section_header("##sec_scripts", "Scripts", static_cast<int>(builtin_entries.size()),
-                                   &scripts_open);
+                    section_header("##sec_scripts", "Scripts", static_cast<int>(builtin_entries.size()), &scripts_open);
                     if (scripts_open)
                     {
                         if (builtin_entries.empty())
@@ -4560,9 +4555,8 @@ void module::core::graphics::ui::c_ui::draw()
             dl->AddRectFilled(ImVec2(origin.x, sb_y), win_max, IM_COL32(11, 11, 13, 255), shell_round,
                               ImDrawFlags_RoundCornersBottom);
             dl->AddRectFilledMultiColor(ImVec2(origin.x + shell_round, sb_y),
-                                        ImVec2(origin.x + size.x - shell_round, sb_y + 1.0f),
-                                        IM_COL32(33, 33, 37, 0), IM_COL32(33, 33, 37, 230), IM_COL32(33, 33, 37, 230),
-                                        IM_COL32(33, 33, 37, 0));
+                                        ImVec2(origin.x + size.x - shell_round, sb_y + 1.0f), IM_COL32(33, 33, 37, 0),
+                                        IM_COL32(33, 33, 37, 230), IM_COL32(33, 33, 37, 230), IM_COL32(33, 33, 37, 0));
 
             const float small_sz = 12.0f * scale;
             dl->AddText(GetFont(), small_sz, ImVec2(origin.x + 16.0f * scale, sb_y + (statusbar_h - small_sz) * 0.5f),
@@ -4579,8 +4573,7 @@ void module::core::graphics::ui::c_ui::draw()
                             kTextMuted, pos);
             }
 
-            const ImVec2 ver_sz =
-                GetFont()->CalcTextSizeA(small_sz, FLT_MAX, 0.0f, ModuleInfo::VersionLabel);
+            const ImVec2 ver_sz = GetFont()->CalcTextSizeA(small_sz, FLT_MAX, 0.0f, ModuleInfo::VersionLabel);
             dl->AddText(GetFont(), small_sz,
                         ImVec2(origin.x + size.x - 16.0f * scale - ver_sz.x, sb_y + (statusbar_h - small_sz) * 0.5f),
                         kTextMuted, ModuleInfo::VersionLabel);
