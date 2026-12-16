@@ -94,8 +94,8 @@ std::size_t AutoExec::RunForCurrentGame()
         }
 
         std::vector<std::filesystem::path> Scripts;
-        for (std::filesystem::directory_iterator It(Shared::autoexecute_folder,
-                                                    std::filesystem::directory_options::skip_permission_denied, Ec),
+        for (std::filesystem::directory_iterator
+                 It(Shared::autoexecute_folder, std::filesystem::directory_options::skip_permission_denied, Ec),
              End;
              !Ec && It != End; It.increment(Ec))
         {
@@ -113,8 +113,7 @@ std::size_t AutoExec::RunForCurrentGame()
             return 0;
         }
 
-        std::sort(Scripts.begin(), Scripts.end(),
-                  [](const std::filesystem::path& A, const std::filesystem::path& B)
+        std::sort(Scripts.begin(), Scripts.end(), [](const std::filesystem::path& A, const std::filesystem::path& B)
                   { return A.filename().native() < B.filename().native(); });
 
         std::size_t Queued = 0;
@@ -123,8 +122,7 @@ std::size_t AutoExec::RunForCurrentGame()
             std::string Source;
             if (!ReadScriptFile(ScriptPath, Source))
             {
-                LOG_WARN("AutoExec", "Skipping unreadable or empty script: %s",
-                         FileNameForLog(ScriptPath).c_str());
+                LOG_WARN("AutoExec", "Skipping unreadable or empty script: %s", FileNameForLog(ScriptPath).c_str());
                 continue;
             }
 

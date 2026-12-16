@@ -6,15 +6,16 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <WinSock2.h>
-#include <WS2tcpip.h>
-#include <Windows.h>
-
 #include "core/diagnostics/log.hpp"
 #include "core/execution/execution_types.hpp"
 #include "core/module_info.hpp"
 #include "core/scheduler/scheduler.hpp"
 
+#include <WinSock2.h>
+
+#include <Windows.h>
+
+#include <WS2tcpip.h>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -313,8 +314,8 @@ bool WriteTextFileAtomic(const std::filesystem::path& finalPath, const std::stri
     std::filesystem::path tempPath = finalPath;
     tempPath += L".tmp." + std::to_wstring(GetCurrentProcessId());
 
-    HANDLE file = CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
-                              nullptr);
+    HANDLE file =
+        CreateFileW(tempPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE)
         return false;
 
@@ -347,9 +348,9 @@ bool WriteTextFileAtomic(const std::filesystem::path& finalPath, const std::stri
 
     if (!moved)
     {
-        HANDLE direct = CreateFileW(finalPath.c_str(), GENERIC_WRITE,
-                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS,
-                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE direct =
+            CreateFileW(finalPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                        nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (direct != INVALID_HANDLE_VALUE)
         {
             DWORD directWritten = 0;
@@ -688,7 +689,8 @@ bool ConnectLoopback(uint16_t port, SOCKET& outSocket, std::string& outError)
             {
                 int socketError = 0;
                 int optionLength = sizeof(socketError);
-                if (getsockopt(socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&socketError), &optionLength) == 0 &&
+                if (getsockopt(socket, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&socketError), &optionLength) ==
+                        0 &&
                     socketError == 0)
                 {
                     connected = true;
@@ -855,17 +857,16 @@ std::pair<uint32_t, std::string> ExecuteOnLocalInstanceImpl(const std::string& s
     auto wait = std::make_shared<WaitState>();
     try
     {
-        task_scheduler::RequestExecutionTracked(
-            script,
-            [wait](const Execution::Result& result)
-            {
-                {
-                    std::lock_guard<std::mutex> lock(wait->mutex);
-                    wait->result = result;
-                    wait->done = true;
-                }
-                wait->condition.notify_all();
-            });
+        task_scheduler::RequestExecutionTracked(script,
+                                                [wait](const Execution::Result& result)
+                                                {
+                                                    {
+                                                        std::lock_guard<std::mutex> lock(wait->mutex);
+                                                        wait->result = result;
+                                                        wait->done = true;
+                                                    }
+                                                    wait->condition.notify_all();
+                                                });
     }
     catch (...)
     {
@@ -894,7 +895,8 @@ std::pair<uint32_t, std::string> ExecuteOnLocalInstanceImpl(const std::string& s
     case Execution::ResultCode::Cancelled:
         return {kStatusFailed, "Cancelled: " + (result.error.empty() ? "execution cancelled" : result.error)};
     case Execution::ResultCode::InvalidState:
-        return {kStatusFailed, "Execution unavailable: " + (result.error.empty() ? "Lua state unavailable" : result.error)};
+        return {kStatusFailed,
+                "Execution unavailable: " + (result.error.empty() ? "Lua state unavailable" : result.error)};
     }
     return {kStatusFailed, "Unknown execution result"};
 }
@@ -1129,12 +1131,11 @@ void DispatchLocalWorker(ManagerState* state, std::shared_ptr<Instances::Dispatc
                                      true);
                         break;
                     case Execution::ResultCode::InvalidState:
-                        SetRunStatus(*state, batch, index, Instances::RunStatus::Failed,
-                                     "Execution unavailable: " +
-                                         (result.error.empty() ? "Lua state unavailable" : result.error),
-                                     "Execution unavailable: " +
-                                         (result.error.empty() ? "Lua state unavailable" : result.error),
-                                     true);
+                        SetRunStatus(
+                            *state, batch, index, Instances::RunStatus::Failed,
+                            "Execution unavailable: " + (result.error.empty() ? "Lua state unavailable" : result.error),
+                            "Execution unavailable: " + (result.error.empty() ? "Lua state unavailable" : result.error),
+                            true);
                         break;
                     }
                 }
@@ -1217,8 +1218,8 @@ void DispatchRemoteWorker(ManagerState* state, std::shared_ptr<Instances::Dispat
     }
     catch (const std::exception& error)
     {
-        SetRunStatus(*state, batch, index, Instances::RunStatus::Failed,
-                     std::string("Dispatch error: ") + error.what(), "Remote dispatch error", true);
+        SetRunStatus(*state, batch, index, Instances::RunStatus::Failed, std::string("Dispatch error: ") + error.what(),
+                     "Remote dispatch error", true);
     }
     catch (...)
     {
@@ -1466,8 +1467,8 @@ uint64_t DispatchScript(const std::string& script, DispatchMode mode)
         run.isSelf = target.isSelf;
         run.status = RunStatus::Pending;
         run.startedMs = batch->startedMs;
-        run.logs.push_back(RunLogEntry{initialTimestamp,
-                                       "Request queued (" + std::to_string(script.size()) + " bytes)", false});
+        run.logs.push_back(
+            RunLogEntry{initialTimestamp, "Request queued (" + std::to_string(script.size()) + " bytes)", false});
     }
 
     {

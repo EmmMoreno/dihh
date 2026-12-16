@@ -3,7 +3,7 @@
 namespace FeatureGates
 {
 
-    // Marker files live under %APPDATA%\Orion. Disabled libraries are skipped when
+// Marker files live under %APPDATA%\Orion. Disabled libraries are skipped when
 // an environment is created; changing a marker takes effect on next inject /
 // teleport, not by unloading an already-running script's library.
 bool OthEnabled();
