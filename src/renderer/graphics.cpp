@@ -10,6 +10,8 @@
 #include "renderer/ui/ui.hpp"
 
 #include <imgui/addons/imgui_notify.h>
+#include <intrin.h>
+#include <tlhelp32.h>
 #include <wincodec.h>
 
 #pragma comment(lib, "windowscodecs.lib")
@@ -25,6 +27,9 @@ int module::core::graphics::c_graphics::vsync_override = -1;
 
 namespace
 {
+void install_raw_input_hooks();
+void set_overlay_cursor(bool enabled);
+
 template <typename T> void release_probe_reference(T*& object)
 {
     T* owned = object;
@@ -231,6 +236,8 @@ void module::core::graphics::c_graphics::initialize()
 
     org_window_proc = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrW(window_handle, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&hk_wndproc)));
+
+    install_raw_input_hooks();
 
     is_initialized = true;
     LOGF("Graphics", "Renderer initialized with the current RenderView offsets");
@@ -532,8 +539,9 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_present(IDXGISwapChain* sw
     if (!FeatureGates::InternalUI())
         show_ui = false;
 
-    if (show_ui)
-        ui::c_ui::draw();
+    // draw() runs every frame so the panel can fade out after show_ui flips
+    // off; it returns immediately once the fade has settled at zero.
+    ui::c_ui::draw();
 
     // Lua-created windows are independent of the main panel and stay up
     // while the internal UI feature is enabled.
@@ -545,6 +553,7 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_present(IDXGISwapChain* sw
     if (show_ui != last_show_ui && graphics->org_window_proc && graphics->window_handle)
     {
         last_show_ui = show_ui;
+        set_overlay_cursor(show_ui);
         if (show_ui)
             CallWindowProc(graphics->org_window_proc, graphics->window_handle, WM_KILLFOCUS, 0, 0);
         else
@@ -554,6 +563,26 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_present(IDXGISwapChain* sw
     ImGui::RenderNotifications();
 
     ImGui::Render();
+
+    // Global fade: scale every vertex's alpha by the panel's eased opacity.
+    const float ui_alpha = ui::c_ui::ui_alpha;
+    if (ui_alpha < 0.999f && ImGui::GetDrawData())
+    {
+        ImDrawData* draw_data = ImGui::GetDrawData();
+        const float clamped = ui_alpha < 0.0f ? 0.0f : ui_alpha;
+        for (int list_index = 0; list_index < draw_data->CmdListsCount; ++list_index)
+        {
+            ImDrawList* list = draw_data->CmdLists[list_index];
+            for (int v = 0; v < list->VtxBuffer.Size; ++v)
+            {
+                ImDrawVert& vertex = list->VtxBuffer[v];
+                const ImU32 alpha = (vertex.col >> IM_COL32_A_SHIFT) & 0xFF;
+                const ImU32 scaled = static_cast<ImU32>(alpha * clamped + 0.5f);
+                vertex.col = (vertex.col & ~IM_COL32_A_MASK) | (scaled << IM_COL32_A_SHIFT);
+            }
+        }
+    }
+
     graphics->d3d11_devicecontext->OMSetRenderTargets(1, &graphics->d3d11_rendertargetview, nullptr);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 
@@ -573,6 +602,205 @@ HRESULT WINAPI module::core::graphics::c_graphics::hk_resize_buffers(IDXGISwapCh
 
 namespace
 {
+using get_raw_input_data_t = UINT(WINAPI*)(HRAWINPUT, UINT, LPVOID, PUINT, UINT);
+using get_raw_input_buffer_t = UINT(WINAPI*)(PRAWINPUT, PUINT, UINT);
+using get_async_key_state_t = SHORT(WINAPI*)(int);
+using get_key_state_t = SHORT(WINAPI*)(int);
+
+get_raw_input_data_t org_get_raw_input_data = nullptr;
+get_raw_input_buffer_t org_get_raw_input_buffer = nullptr;
+get_async_key_state_t org_get_async_key_state = nullptr;
+get_key_state_t org_get_key_state = nullptr;
+
+// Address range of Module.dll itself. ImGui's Win32 backend (statically linked
+// into this module) polls GetKeyState for Ctrl/Shift/Alt every frame, so calls
+// coming from our own image must always reach the real functions; only calls
+// from Roblox's code are filtered while the overlay is open.
+uintptr_t g_self_base = 0;
+uintptr_t g_self_end = 0;
+
+__forceinline bool caller_is_overlay()
+{
+    const uintptr_t ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    return ret >= g_self_base && ret < g_self_end;
+}
+
+// Roblox reads mouse and keyboard through Raw Input and polls key state
+// directly, which bypasses WM_* messages entirely. While the overlay is up
+// these user32 hooks report "nothing pressed / no data" so clicks, wheel
+// steps and keystrokes land in ImGui and never reach the game.
+UINT WINAPI hk_get_raw_input_data(HRAWINPUT raw_input, UINT command, LPVOID data, PUINT size, UINT header_size)
+{
+    if (module::core::graphics::c_graphics::show_ui && !caller_is_overlay())
+    {
+        if (size)
+            *size = 0;
+        return 0;
+    }
+    return org_get_raw_input_data ? org_get_raw_input_data(raw_input, command, data, size, header_size) : 0;
+}
+
+UINT WINAPI hk_get_raw_input_buffer(PRAWINPUT data, PUINT size, UINT header_size)
+{
+    if (module::core::graphics::c_graphics::show_ui && !caller_is_overlay())
+    {
+        if (size)
+            *size = 0;
+        return 0;
+    }
+    return org_get_raw_input_buffer ? org_get_raw_input_buffer(data, size, header_size) : 0;
+}
+
+SHORT WINAPI hk_get_async_key_state(int vk)
+{
+    if (module::core::graphics::c_graphics::show_ui && !caller_is_overlay())
+        return 0;
+    return org_get_async_key_state ? org_get_async_key_state(vk) : 0;
+}
+
+SHORT WINAPI hk_get_key_state(int vk)
+{
+    if (module::core::graphics::c_graphics::show_ui && !caller_is_overlay())
+        return 0;
+    return org_get_key_state ? org_get_key_state(vk) : 0;
+}
+
+// Minimal inline detour: a 14-byte absolute jump at the entry with a
+// copied-instruction trampoline that resumes the original function.
+bool install_jump_detour(void* target, void* replacement, size_t patch_len, void** out_trampoline)
+{
+    if (!target || !replacement || !out_trampoline || patch_len < 14)
+        return false;
+    auto* trampoline =
+        static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!trampoline)
+        return false;
+    memcpy(trampoline, target, patch_len);
+    uint8_t* jmp_back = trampoline + patch_len;
+    jmp_back[0] = 0xFF;
+    jmp_back[1] = 0x25;
+    jmp_back[2] = jmp_back[3] = jmp_back[4] = jmp_back[5] = 0;
+    void* resume = static_cast<uint8_t*>(target) + patch_len;
+    memcpy(jmp_back + 6, &resume, sizeof(resume));
+
+    uint8_t patch[14] = {0xFF, 0x25, 0, 0, 0, 0};
+    memcpy(patch + 6, &replacement, sizeof(replacement));
+
+    DWORD previous = 0;
+    if (!VirtualProtect(target, patch_len, PAGE_EXECUTE_READWRITE, &previous))
+    {
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return false;
+    }
+    memcpy(target, patch, sizeof(patch));
+    FlushInstructionCache(GetCurrentProcess(), target, patch_len);
+    VirtualProtect(target, patch_len, previous, &previous);
+    *out_trampoline = trampoline;
+    return true;
+}
+
+// GetRawInputData in user32 is a hotpatch thunk (`jmp [rip+rel]`) forwarding
+// to win32u, so redirect the pointer it jumps through instead of its bytes.
+bool redirect_jmp_thunk(void* thunk, void* replacement, void** out_original)
+{
+    auto* bytes = static_cast<uint8_t*>(thunk);
+    if (bytes[0] != 0xFF || bytes[1] != 0x25)
+        return false;
+    int32_t rel = 0;
+    memcpy(&rel, bytes + 2, sizeof(rel));
+    void** slot = reinterpret_cast<void**>(bytes + 6 + rel);
+    DWORD previous = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &previous))
+        return false;
+    *out_original = *slot;
+    *slot = replacement;
+    VirtualProtect(slot, sizeof(void*), previous, &previous);
+    return true;
+}
+
+void install_raw_input_hooks()
+{
+    static std::once_flag once;
+    std::call_once(once,
+                   []()
+                   {
+                       // Module.dll is manually mapped, so GetModuleHandleExW does not see it.
+                       // VirtualQuery around one of our own functions gives the mapped region
+                       // that holds our code (including the statically linked ImGui backend).
+                       MEMORY_BASIC_INFORMATION mbi{};
+                       if (VirtualQuery(reinterpret_cast<LPCVOID>(&caller_is_overlay), &mbi, sizeof(mbi)))
+                       {
+                           g_self_base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+                           g_self_end = g_self_base + mbi.RegionSize;
+                       }
+
+                       HMODULE user32 = GetModuleHandleW(L"user32.dll");
+                       if (!user32)
+                           return;
+                       int installed = 0;
+
+                       if (void* fn = reinterpret_cast<void*>(GetProcAddress(user32, "GetRawInputData")))
+                       {
+                           if (redirect_jmp_thunk(fn, reinterpret_cast<void*>(&hk_get_raw_input_data),
+                                                  reinterpret_cast<void**>(&org_get_raw_input_data)) ||
+                               install_jump_detour(fn, reinterpret_cast<void*>(&hk_get_raw_input_data), 14,
+                                                   reinterpret_cast<void**>(&org_get_raw_input_data)))
+                               ++installed;
+                       }
+                       if (void* fn = reinterpret_cast<void*>(GetProcAddress(user32, "GetRawInputBuffer")))
+                       {
+                           if (install_jump_detour(fn, reinterpret_cast<void*>(&hk_get_raw_input_buffer), 20,
+                                                   reinterpret_cast<void**>(&org_get_raw_input_buffer)))
+                               ++installed;
+                       }
+                       if (void* fn = reinterpret_cast<void*>(GetProcAddress(user32, "GetAsyncKeyState")))
+                       {
+                           if (install_jump_detour(fn, reinterpret_cast<void*>(&hk_get_async_key_state), 19,
+                                                   reinterpret_cast<void**>(&org_get_async_key_state)))
+                               ++installed;
+                       }
+                       if (void* fn = reinterpret_cast<void*>(GetProcAddress(user32, "GetKeyState")))
+                       {
+                           if (install_jump_detour(fn, reinterpret_cast<void*>(&hk_get_key_state), 15,
+                                                   reinterpret_cast<void**>(&org_get_key_state)))
+                               ++installed;
+                       }
+                       LOGF("Graphics", "raw input hooks installed: %d user32 functions hooked", installed);
+                   });
+}
+
+// The overlay needs a visible, unclipped cursor. ShowCursor works on a
+// process-wide counter, so every increment made while opening is undone when
+// the panel closes to leave Roblox's own cursor state untouched.
+int g_cursor_hidden_increments = 0;
+
+void set_overlay_cursor(bool enabled)
+{
+    static bool unlocked = false;
+    if (enabled == unlocked)
+        return;
+    unlocked = enabled;
+
+    if (enabled)
+    {
+        ClipCursor(nullptr);
+        g_cursor_hidden_increments = 0;
+        int display_count = ShowCursor(TRUE);
+        while (display_count < 0 && g_cursor_hidden_increments < 32)
+        {
+            ++g_cursor_hidden_increments;
+            display_count = ShowCursor(TRUE);
+        }
+        ++g_cursor_hidden_increments;
+    }
+    else
+    {
+        for (int i = 0; i < g_cursor_hidden_increments; ++i)
+            ShowCursor(FALSE);
+        g_cursor_hidden_increments = 0;
+    }
+}
+
 void release_held_game_inputs(HWND hwnd, WNDPROC org_proc)
 {
     if (!org_proc)

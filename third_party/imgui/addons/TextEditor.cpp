@@ -2003,6 +2003,10 @@ const TextEditor::Palette& TextEditor::GetDarkPalette()
 			0x40000000, // Current line fill
 			0x40808080, // Current line fill (inactive)
 			0x40a0a0a0, // Current line edge
+			0xffacfbfd, // Function name
+			0xfff7d684, // Builtin
+			0xfff1a161, // Property
+			0xff00c6ff, // Literal
 		} };
 	return p;
 }
@@ -2031,6 +2035,10 @@ const TextEditor::Palette& TextEditor::GetLightPalette()
 			0x40000000, // Current line fill
 			0x40808080, // Current line fill (inactive)
 			0x40000000, // Current line edge
+			0xffacfbfd, // Function name
+			0xfff7d684, // Builtin
+			0xfff1a161, // Property
+			0xff00c6ff, // Literal
 		} };
 	return p;
 }
@@ -2059,6 +2067,10 @@ const TextEditor::Palette& TextEditor::GetRetroBluePalette()
 			0x40000000, // Current line fill
 			0x40808080, // Current line fill (inactive)
 			0x40000000, // Current line edge
+			0xffacfbfd, // Function name
+			0xfff7d684, // Builtin
+			0xfff1a161, // Property
+			0xff00c6ff, // Literal
 		} };
 	return p;
 }
@@ -2116,6 +2128,142 @@ void TextEditor::Colorize(int aFromLine, int aLines)
 	mColorRangeMax = std::max(mColorRangeMin, mColorRangeMax);
 	mCheckComments = true;
 }
+
+namespace
+{
+bool IsLuauIdentStart(char c)
+{
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+bool IsLuauIdentChar(char c)
+{
+	return IsLuauIdentStart(c) || (c >= '0' && c <= '9');
+}
+
+bool IsLuauSpace(char c)
+{
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+// Recolors identifiers the way Roblox Studio's Luau editor does: keywords
+// pink, built-in functions and datatypes cyan, function call/declaration names
+// pale yellow, properties light blue, literals orange and plain text grey.
+// Strings, numbers, comments and punctuation are left to the generic pass.
+void ColorizeLuauLine(std::vector<TextEditor::Glyph>& line, const std::string& buffer)
+{
+	static const std::unordered_set<std::string> kBuiltins = {
+		"print", "warn", "__print", "require", "type", "typeof", "tostring", "tonumber", "pairs", "ipairs", "next",
+		"select", "error", "assert", "pcall", "xpcall", "setmetatable", "getmetatable", "rawget", "rawset", "rawequal",
+		"rawlen", "unpack", "getfenv", "setfenv", "loadstring", "load", "collectgarbage", "newproxy", "tick", "time",
+		"elapsedTime", "wait", "spawn", "delay", "settings", "UserSettings", "PluginManager", "stats", "version", "gcinfo",
+		"task", "coroutine", "table", "string", "math", "os", "io", "debug", "utf8", "bit32", "buffer", "package",
+		"Instance", "Vector2", "Vector3", "CFrame", "Color3", "BrickColor", "UDim", "UDim2", "Ray", "Region3",
+		"Region3int16", "TweenInfo", "NumberRange", "NumberSequence", "ColorSequence", "ColorSequenceKeypoint",
+		"NumberSequenceKeypoint", "Rect", "Random", "Enum", "Faces", "Axes", "RaycastParams", "OverlapParams",
+		"PhysicalProperties", "DateTime", "Vector3int16", "Vector2int16", "PathWaypoint", "DockWidgetPluginGuiInfo",
+		"CatalogSearchParams", "FloatCurveKey", "RotationCurveKey", "SharedTable", "_G", "_VERSION", "shared", "workspace",
+		"game", "script", "plugin"
+	};
+	static const std::unordered_set<std::string> kLiterals = {"nil", "true", "false"};
+	static const std::unordered_set<std::string> kKeywords = {
+		"and", "break", "continue", "do", "else", "elseif", "end", "for", "function", "if", "in", "local", "not", "or",
+		"repeat", "return", "then", "until", "while"
+	};
+
+	const size_t n = buffer.size();
+	auto prev_significant = [&](size_t i, char& before) -> char
+	{
+		before = '\0';
+		while (i > 0)
+		{
+			const char c = buffer[i - 1];
+			if (!IsLuauSpace(c))
+			{
+				before = (i > 1) ? buffer[i - 2] : '\0';
+				return c;
+			}
+			--i;
+		}
+		return '\0';
+	};
+	auto prev_word_is = [&](size_t i, const char* word) -> bool
+	{
+		while (i > 0 && IsLuauSpace(buffer[i - 1]))
+			--i;
+		const size_t end = i;
+		while (i > 0 && IsLuauIdentChar(buffer[i - 1]))
+			--i;
+		return buffer.compare(i, end - i, word) == 0;
+	};
+	auto next_significant = [&](size_t i) -> char
+	{
+		while (i < n)
+		{
+			const char c = buffer[i];
+			if (!IsLuauSpace(c))
+				return c;
+			++i;
+		}
+		return '\0';
+	};
+
+	for (size_t i = 0; i < n;)
+	{
+		if (!IsLuauIdentStart(buffer[i]))
+		{
+			++i;
+			continue;
+		}
+		size_t j = i + 1;
+		while (j < n && IsLuauIdentChar(buffer[j]))
+			++j;
+
+		const auto current = line[i].mColorIndex;
+		if (current != TextEditor::PaletteIndex::Identifier && current != TextEditor::PaletteIndex::KnownIdentifier &&
+			current != TextEditor::PaletteIndex::Keyword && current != TextEditor::PaletteIndex::Default)
+		{
+			i = j;
+			continue;
+		}
+		bool protected_span = false;
+		for (size_t k = i; k < j; ++k)
+			if (line[k].mComment || line[k].mMultiLineComment || line[k].mPreprocessor)
+				protected_span = true;
+		if (protected_span)
+		{
+			i = j;
+			continue;
+		}
+
+		const std::string word(buffer, i, j - i);
+		char before_prev = '\0';
+		const char prev = prev_significant(i, before_prev);
+		const char next = next_significant(j);
+		const bool member_dot = (prev == '.' && before_prev != '.');
+		TextEditor::PaletteIndex color = TextEditor::PaletteIndex::Default;
+
+		if (member_dot)
+			color = (next == '(') ? TextEditor::PaletteIndex::FunctionName : TextEditor::PaletteIndex::Property;
+		else if (prev == ':')
+			color = TextEditor::PaletteIndex::FunctionName;
+		else if (prev_word_is(i, "function"))
+			color = TextEditor::PaletteIndex::FunctionName;
+		else if (kKeywords.count(word) != 0)
+			color = TextEditor::PaletteIndex::Keyword;
+		else if (kLiterals.count(word) != 0)
+			color = TextEditor::PaletteIndex::Literal;
+		else if (kBuiltins.count(word) != 0)
+			color = TextEditor::PaletteIndex::Builtin;
+		else if (next == '(')
+			color = TextEditor::PaletteIndex::FunctionName;
+
+		for (size_t k = i; k < j; ++k)
+			line[k].mColorIndex = color;
+		i = j;
+	}
+}
+} // namespace
 
 void TextEditor::ColorizeRange(int aFromLine, int aToLine)
 {
@@ -2219,6 +2367,9 @@ void TextEditor::ColorizeRange(int aFromLine, int aToLine)
 				first = token_end;
 			}
 		}
+
+		if (mLanguageDefinition.mName == "Lua")
+			ColorizeLuauLine(line, buffer);
 	}
 }
 

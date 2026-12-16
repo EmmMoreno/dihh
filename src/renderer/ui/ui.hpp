@@ -316,6 +316,9 @@ class c_ui
     static int active_tab;
     static int tab_counter;
     static int current_script;
+    // Eased opacity of the main panel (0 hidden .. 1 fully visible), read by
+    // the renderer to fade the whole overlay in and out.
+    static float ui_alpha;
 
     static void fire_callback_void(int ref);
     static void fire_callback_bool(int ref, bool val);

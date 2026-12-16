@@ -36,6 +36,10 @@ public:
 		CurrentLineFill,
 		CurrentLineFillInactive,
 		CurrentLineEdge,
+		FunctionName,
+		Builtin,
+		Property,
+		Literal,
 		Max
 	};
 
